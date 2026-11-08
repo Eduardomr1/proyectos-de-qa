@@ -12,6 +12,8 @@ import {
   analizarEstabilidadSuite,
   evaluarCompuertaCalidad,
   obtenerVectoresOwasp,
+  auditarAccesibilidadHtml,
+  evaluarContrasteWcag,
 } from './index.js';
 
 function leerOpcion(args, bandera, porDefecto = undefined) {
@@ -42,6 +44,12 @@ Comandos disponibles:
 
   vectores-owasp [--categoria <ID>]
       Exporta el catalogo defensivo de vectores OWASP API Security Top 10 (2023).
+
+  auditar-a11y [--archivo <componente.html>] [--html "<markup>"]
+      Audita accesibilidad semántica WCAG 2.1 AA en fragmentos HTML.
+
+  calcular-contraste --fg <#HEX> --bg <#HEX> [--grande]
+      Calcula ratio de contraste y evalúa cumplimiento WCAG 2.1 AA/AAA.
 `;
   process.stdout.write(texto);
 }
@@ -120,6 +128,35 @@ export function ejecutarCli(argv = process.argv.slice(2)) {
       const vectores = obtenerVectoresOwasp(categoria);
       process.stdout.write(`${JSON.stringify(vectores, null, 2)}\n`);
       return 0;
+    }
+
+    case 'auditar-a11y': {
+      const ruta = leerOpcion(argv, '--archivo');
+      const inlineHtml = leerOpcion(argv, '--html');
+      let html = inlineHtml;
+      if (!html && ruta) {
+        html = readFileSync(resolve(ruta), 'utf8');
+      }
+      if (!html) {
+        process.stderr.write('Se requiere especificar --archivo <ruta> o --html "<markup>".\n');
+        return 1;
+      }
+      const resultado = auditarAccesibilidadHtml(html);
+      process.stdout.write(`${JSON.stringify(resultado, null, 2)}\n`);
+      return resultado.pasaCompuertaA11y ? 0 : 1;
+    }
+
+    case 'calcular-contraste': {
+      const fg = leerOpcion(argv, '--fg');
+      const bg = leerOpcion(argv, '--bg');
+      const esGrande = argv.includes('--grande');
+      if (!fg || !bg) {
+        process.stderr.write('Se requiere especificar --fg <#HEX> y --bg <#HEX>.\n');
+        return 1;
+      }
+      const resultado = evaluarContrasteWcag(fg, bg, esGrande);
+      process.stdout.write(`${JSON.stringify(resultado, null, 2)}\n`);
+      return resultado.pasaAa ? 0 : 1;
     }
 
     default:
