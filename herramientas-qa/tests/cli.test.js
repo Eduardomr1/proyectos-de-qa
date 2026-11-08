@@ -157,4 +157,31 @@ describe('cli · Integracion de linea de comandos herramientas-qa', () => {
     assert.equal(contratoInvalido.status, 1);
     assert.match(contratoInvalido.stderr, /contrato desconocido/);
   });
+
+  it('ejecuta auditar-a11y y calcular-contraste con codigos de salida conformes', () => {
+    // Contraste alto pasa con 0
+    const contrasteOk = correrCli(['calcular-contraste', '--fg', '#000000', '--bg', '#FFFFFF']);
+    assert.equal(contrasteOk.status, 0);
+    assert.equal(JSON.parse(contrasteOk.stdout).ratio, 21);
+
+    // Contraste bajo falla con 1
+    const contrasteBajo = correrCli(['calcular-contraste', '--fg', '#999999', '--bg', '#FFFFFF']);
+    assert.equal(contrasteBajo.status, 1);
+    assert.equal(JSON.parse(contrasteBajo.stdout).pasaAa, false);
+
+    // HTML accesible pasa con 0
+    const a11yOk = correrCli([
+      'auditar-a11y',
+      '--html',
+      '<button type="button" aria-label="Aceptar">OK</button>',
+    ]);
+    assert.equal(a11yOk.status, 0);
+    assert.equal(JSON.parse(a11yOk.stdout).pasaCompuertaA11y, true);
+
+    // HTML con imagen sin alt falla con 1
+    const a11yFalla = correrCli(['auditar-a11y', '--html', '<img src="banner.png">']);
+    assert.equal(a11yFalla.status, 1);
+    assert.equal(JSON.parse(a11yFalla.stdout).pasaCompuertaA11y, false);
+    assert.equal(JSON.parse(a11yFalla.stdout).criticasCount, 1);
+  });
 });
