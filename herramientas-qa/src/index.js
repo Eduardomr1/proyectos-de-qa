@@ -27,3 +27,11 @@ export {
   auditarCabecerasSeguridadHttp,
   auditarFugaInformacionError,
 } from './auditor-seguridad-api.js';
+
+export {
+  hexARgb,
+  calcularLuminanciaRelativa,
+  calcularRatioContraste,
+  evaluarContrasteWcag,
+  auditarAccesibilidadHtml,
+} from './auditor-accesibilidad-web.js';
