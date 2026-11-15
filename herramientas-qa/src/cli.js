@@ -14,6 +14,10 @@ import {
   obtenerVectoresOwasp,
   auditarAccesibilidadHtml,
   evaluarContrasteWcag,
+  parsearLcov,
+  evaluarCompuertaCobertura,
+  compararCoberturaContraLineaBase,
+  formatearResumenCoberturaMarkdown,
 } from './index.js';
 
 function leerOpcion(args, bandera, porDefecto = undefined) {
@@ -50,6 +54,9 @@ Comandos disponibles:
 
   calcular-contraste --fg <#HEX> --bg <#HEX> [--grande]
       Calcula ratio de contraste y evalúa cumplimiento WCAG 2.1 AA/AAA.
+
+  auditar-cobertura --archivo <lcov.info> [--min-lineas N] [--min-ramas N] [--base <base.lcov.info>] [--markdown]
+      Audita cobertura LCOV, verifica regresiones contra linea base y evalua la compuerta CI.
 `;
   process.stdout.write(texto);
 }
@@ -157,6 +164,46 @@ export function ejecutarCli(argv = process.argv.slice(2)) {
       const resultado = evaluarContrasteWcag(fg, bg, esGrande);
       process.stdout.write(`${JSON.stringify(resultado, null, 2)}\n`);
       return resultado.pasaAa ? 0 : 1;
+    }
+
+    case 'auditar-cobertura': {
+      const rutaArchivo = leerOpcion(argv, '--archivo');
+      if (!rutaArchivo) {
+        process.stderr.write('Se requiere especificar --archivo <ruta/lcov.info>.\n');
+        return 1;
+      }
+      const minLineas = Number.parseFloat(leerOpcion(argv, '--min-lineas', '80'));
+      const minRamas = Number.parseFloat(leerOpcion(argv, '--min-ramas', '70'));
+      const minFunciones = Number.parseFloat(leerOpcion(argv, '--min-funciones', '80'));
+      const rutaBase = leerOpcion(argv, '--base');
+      const formatoMarkdown = argv.includes('--markdown');
+
+      const registros = parsearLcov(readFileSync(resolve(rutaArchivo), 'utf8'));
+      const evaluacion = evaluarCompuertaCobertura(registros, {
+        minLineasPorc: minLineas,
+        minRamasPorc: minRamas,
+        minFuncionesPorc: minFunciones,
+      });
+
+      let comparativaBase = null;
+      let pasaRegresion = true;
+      if (rutaBase) {
+        const registrosBase = parsearLcov(readFileSync(resolve(rutaBase), 'utf8'));
+        comparativaBase = compararCoberturaContraLineaBase(registros, registrosBase);
+        pasaRegresion = comparativaBase.sinRegresion;
+      }
+
+      const aprobadaTotal = evaluacion.aprobada && pasaRegresion;
+
+      if (formatoMarkdown) {
+        process.stdout.write(`${formatearResumenCoberturaMarkdown(evaluacion)}\n`);
+      } else {
+        process.stdout.write(
+          `${JSON.stringify({ ...evaluacion, aprobada: aprobadaTotal, comparativaBase }, null, 2)}\n`
+        );
+      }
+
+      return aprobadaTotal ? 0 : 1;
     }
 
     default:
