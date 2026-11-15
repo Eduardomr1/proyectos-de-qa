@@ -5,13 +5,14 @@
 [![Dependencies](https://img.shields.io/badge/Dependencies-0%20(Zero%20Supply--Chain%20Risk)-059669)](#)
 [![Test Runner](https://img.shields.io/badge/Runner-node%3Atest%20(100%25%20Pass)-2563eb)](#)
 
-Biblioteca modular y herramienta de línea de comandos (CLI) construida exclusivamente sobre APIs nativas de **Node.js 22** (`node:crypto`, `node:test`, `node:assert/strict`, `node:fs`) con **cero dependencias externas**, diseñada para estandarizar cinco pilares críticos de automatización QA e Ingeniería de Confiabilidad:
+Biblioteca modular y herramienta de línea de comandos (CLI) construida exclusivamente sobre APIs nativas de **Node.js 22** (`node:crypto`, `node:test`, `node:assert/strict`, `node:fs`) con **cero dependencias externas**, diseñada para estandarizar seis pilares críticos de automatización QA e Ingeniería de Confiabilidad:
 
 1. **Generación Determinista de Datos y Análisis de Valores Límite (BVA / EP):** Semillas reproducibles mediante `SHA-256` + `Mulberry32` para replicar fallos de CI exactamente iguales en entorno local.
 2. **Validación Estricta de Contratos JSON Schema & Presupuestos HTTP SLA:** Detección temprana de deriva de tipos (`0`/`1` frente a `boolean` como en `BUG-006`), propiedades filtradas no documentadas (`additionalProperties: false`) y violaciones de latencia.
 3. **Analizador de Estabilidad de Suites & Flakiness Gate (Playwright JSON & JUnit XML):** Cuantificación de *flip-rate* entre corridas, detección de pruebas que aprueban tras reintento, cálculo de percentiles de duración ($P50, P90, P95, P99$) y compuerta de calidad bloqueante para mantener **0% pruebas intermitentes**.
 4. **Auditor Defensivo de Seguridad API (OWASP API Top 10 · 2023):** Catálogo inmutable de vectores de verificación defensiva (`BOLA`, `Broken Auth`, `BOPLA / Mass Assignment`, `Resource Consumption`, `Injection / Prototype Pollution`), auditor de cabeceras HTTP/CORS y detector de fugas de *stack traces* o errores crudos de SQL.
 5. **Auditoría de Accesibilidad Web (WCAG 2.1 AA) y Contraste de Color:** Algoritmo matemático de luminancia relativa y ratio de contraste ($L_1 + 0.05 / L_2 + 0.05$) conforme a W3C/WCAG 2.1, auditoría de semántica HTML (`alt` en imágenes, nombres accesibles en botones/enlaces, inputs con labels asociados, orden jerárquico de encabezados `<h1>`-`<h6>`, `lang` en `<html>`, enlaces vacíos o ambiguos) y compuertas de calidad a11y.
+6. **Analizador de Cobertura LCOV & Compuerta de Regresión (*Ratchet Gate*):** Parser nativo de reportes estándar `lcov.info`, agrupación de rangos de líneas descubiertas, evaluación ponderada global y umbrales estrictos para módulos críticos (`auth`, `pagos`), detección de regresiones contra línea base y generación de reportes ejecutivos Markdown para Pull Requests.
 
 ---
 
@@ -25,6 +26,7 @@ flowchart TB
     Barrel --> Est["analizador-estabilidad.js<br/>Playwright JSON & JUnit XML<br/>Flip-Rate + Percentiles P50-P99"]
     Barrel --> Seg["auditor-seguridad-api.js<br/>Vectores OWASP API 2023<br/>Cabeceras HTTP + Anti-Leak SQL/Stack"]
     Barrel --> A11y["auditor-accesibilidad-web.js<br/>WCAG 2.1 AA & Ratios Contraste<br/>Semantica HTML & Formularios"]
+    Barrel --> Cob["analizador-cobertura.js<br/>Parser LCOV + Ratchet Gate<br/>Umbrales Criticos & Markdown"]
 ```
 
 > 📖 **Justificación arquitectónica:** Consulta [`docs/arquitectura/adr-001-contratos-y-datos-deterministas.md`](../docs/arquitectura/adr-001-contratos-y-datos-deterministas.md).
@@ -70,6 +72,9 @@ node src/cli.js auditar-a11y --archivo ./plantilla.html
 
 # 7. Calcular ratio de contraste WCAG y verificar cumplimiento AA / AAA
 node src/cli.js calcular-contraste --fg "#3b82f6" --bg "#ffffff" --tamano normal
+
+# 8. Auditar cobertura LCOV, regresiones contra linea base y emitir resumen Markdown
+node src/cli.js auditar-cobertura --archivo ./coverage/lcov.info --min-lineas 85 --base ./base-lcov.info --markdown
 ```
 
 ---
@@ -138,4 +143,5 @@ const veredictoA11y = auditarAccesibilidadHtml(`
 | `tests/analizador-estabilidad.test.js` | Interpolación de percentiles $P50\text{–}P99$, normalización recursiva de suites Playwright y JUnit XML, detección de *flip-rate* multicorrida y compuertas CI. |
 | `tests/auditor-seguridad-api.test.js` | Inmutabilidad de las 5 categorías OWASP API 2023, evaluación de cabeceras HTTP/CORS/HSTS y detección de fugas de trazas V8 y errores `SQLITE_ERROR`. |
 | `tests/auditor-accesibilidad-web.test.js` | Algoritmo WCAG 2.1 de luminancia relativa y ratio de contraste, validación AA/AAA (normal y grande), detección de `<img>` sin `alt`, `<input>` sin etiqueta/`aria-label`, saltos de jerarquía en encabezados `<h1>`-`<h6>`, falta de atributo `lang` y enlaces vacíos o ambiguos. |
-| `tests/cli.test.js` | Pruebas de integración en subproceso real (`execFileSync`) verificando salida JSON estándar y códigos de salida POSIX (`0` aprobado / `1` bloqueado) para todos los subcomandos, incluyendo `auditar-a11y` y `calcular-contraste`. |
+| `tests/analizador-cobertura.test.js` | Parser LCOV detallado y resumido, agrupación de rangos descubiertos, evaluación ponderada global con umbrales en rutas críticas, comparativa anti-regresión contra línea base y formateo Markdown. |
+| `tests/cli.test.js` | Pruebas de integración en subproceso real (`execFileSync`) verificando salida JSON estándar y códigos de salida POSIX (`0` aprobado / `1` bloqueado) para todos los subcomandos, incluyendo `auditar-a11y`, `calcular-contraste` y `auditar-cobertura`. |
