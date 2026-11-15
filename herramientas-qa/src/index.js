@@ -35,3 +35,12 @@ export {
   evaluarContrasteWcag,
   auditarAccesibilidadHtml,
 } from './auditor-accesibilidad-web.js';
+
+export {
+  agruparRangosLineas,
+  parsearLcov,
+  calcularResumenCobertura,
+  evaluarCompuertaCobertura,
+  compararCoberturaContraLineaBase,
+  formatearResumenCoberturaMarkdown,
+} from './analizador-cobertura.js';
