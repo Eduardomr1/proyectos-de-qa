@@ -184,4 +184,57 @@ describe('cli · Integracion de linea de comandos herramientas-qa', () => {
     assert.equal(JSON.parse(a11yFalla.stdout).pasaCompuertaA11y, false);
     assert.equal(JSON.parse(a11yFalla.stdout).criticasCount, 1);
   });
+
+  it('ejecuta auditar-cobertura con LCOV, linea base y salida Markdown', () => {
+    const dirTemporal = mkdtempSync(join(tmpdir(), 'herramientas-qa-lcov-'));
+    try {
+      const archivoBase = join(dirTemporal, 'base.info');
+      const archivoActualOk = join(dirTemporal, 'actual-ok.info');
+      const archivoRegresion = join(dirTemporal, 'regresion.info');
+
+      writeFileSync(
+        archivoBase,
+        'SF:src/core.js\nDA:1,1\nDA:2,1\nDA:3,1\nDA:4,1\nDA:5,0\nend_of_record\n',
+        'utf8'
+      );
+      writeFileSync(
+        archivoActualOk,
+        'SF:src/core.js\nDA:1,2\nDA:2,2\nDA:3,2\nDA:4,2\nDA:5,2\nend_of_record\n',
+        'utf8'
+      );
+      writeFileSync(
+        archivoRegresion,
+        'SF:src/core.js\nDA:1,1\nDA:2,1\nDA:3,0\nDA:4,0\nDA:5,0\nend_of_record\n',
+        'utf8'
+      );
+
+      const okRes = correrCli([
+        'auditar-cobertura',
+        '--archivo',
+        archivoActualOk,
+        '--base',
+        archivoBase,
+        '--min-lineas',
+        '90',
+      ]);
+      assert.equal(okRes.status, 0);
+      const parsedOk = JSON.parse(okRes.stdout);
+      assert.equal(parsedOk.aprobada, true);
+      assert.equal(parsedOk.comparativaBase.sinRegresion, true);
+      assert.equal(parsedOk.comparativaBase.mejoras[0].deltaPorc, 20);
+
+      const failRes = correrCli([
+        'auditar-cobertura',
+        '--archivo',
+        archivoRegresion,
+        '--min-lineas',
+        '80',
+        '--markdown',
+      ]);
+      assert.equal(failRes.status, 1);
+      assert.match(failRes.stdout, /Compuerta de Cobertura QA: RECHAZADA/);
+    } finally {
+      rmSync(dirTemporal, { recursive: true, force: true });
+    }
+  });
 });
