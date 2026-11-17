@@ -5,9 +5,12 @@ import {
   crearGeneradorDeterminista,
   generarValoresLimiteTexto,
   generarValoresLimiteEntero,
+  generarFronterasNumericasAvanzadas,
+  generarVectoresEntradaHostil,
+  generarFechasLimiteCalendario,
   generarCredencialesPrueba,
   generarPayloadTarea,
-} from '../src/generador-datos.js';
+} from '../src/index.js';
 
 describe('generador-datos · PRNG determinista con semilla', () => {
   it('reproduce exactamente la misma secuencia de enteros, tokens y UUIDv4 con igual semilla', () => {
@@ -126,5 +129,160 @@ describe('generador-datos · Fixtures de dominio Gestor de Tareas', () => {
     assert.equal(generarPayloadTarea('t1', 'excedeMaximo').title.length, 201);
     assert.equal(generarPayloadTarea('t1', 'soloEspacios').title.trim(), '');
     assert.equal(generarPayloadTarea('t1', 'vacia').title, '');
+  });
+});
+
+describe('generador-datos · Fronteras numericas avanzadas IEEE-754', () => {
+  it('incluye cero negativo, deriva binaria 0.1+0.2, subnormales, Safe Integer e infinitos', () => {
+    const casos = generarFronterasNumericasAvanzadas({ min: 0, max: 100 });
+    const porId = new Map(casos.map((c) => [c.id, c]));
+
+    assert.equal(porId.get('bajo-minimo').valor, -1);
+    assert.equal(porId.get('bajo-minimo').validoEsperado, false);
+    assert.equal(porId.get('en-minimo').valor, 0);
+    assert.equal(porId.get('en-minimo').validoEsperado, true);
+    assert.equal(porId.get('sobre-maximo').valor, 101);
+    assert.equal(porId.get('sobre-maximo').validoEsperado, false);
+
+    assert.equal(porId.get('menos-cero').esCeroNegativo, true);
+    assert.equal(Object.is(porId.get('menos-cero').valor, -0), true);
+    assert.equal(porId.get('menos-cero').validoEsperado, false);
+
+    assert.equal(porId.get('ieee754-suma-binaria').valor, 0.1 + 0.2);
+    assert.equal(porId.get('ieee754-suma-binaria').validoEsperado, false);
+    assert.equal(porId.get('subnormal-min-value').valor, Number.MIN_VALUE);
+    assert.equal(porId.get('epsilon').valor, Number.EPSILON);
+    assert.equal(porId.get('sobre-max-safe-integer').esEntero, true);
+    assert.equal(porId.get('sobre-max-safe-integer').validoEsperado, false);
+    assert.equal(porId.get('infinito-positivo').esFinito, false);
+    assert.equal(porId.get('infinito-negativo').esFinito, false);
+    assert.equal(Number.isNaN(porId.get('nan').valor), true);
+  });
+
+  it('calcula pasos decimales exactos y valida exceso de escala cuando permitirDecimales es true', () => {
+    const casos = generarFronterasNumericasAvanzadas({
+      min: -5.5,
+      max: 12.25,
+      permitirDecimales: true,
+      precisionDecimales: 2,
+    });
+    const porId = new Map(casos.map((c) => [c.id, c]));
+
+    assert.equal(porId.get('bajo-minimo').valor, -5.51);
+    assert.equal(porId.get('bajo-minimo').validoEsperado, false);
+    assert.equal(porId.get('en-minimo').valor, -5.5);
+    assert.equal(porId.get('sobre-minimo').valor, -5.49);
+    assert.equal(porId.get('bajo-maximo').valor, 12.24);
+    assert.equal(porId.get('en-maximo').valor, 12.25);
+    assert.equal(porId.get('sobre-maximo').valor, 12.26);
+    assert.equal(porId.get('sobre-maximo').validoEsperado, false);
+    assert.equal(porId.get('negativo-inmediato').valor, -0.01);
+    assert.equal(porId.get('negativo-inmediato').validoEsperado, true);
+    assert.equal(porId.get('precision-decimal-excedida').valor, -5.499);
+    assert.equal(porId.get('precision-decimal-excedida').validoEsperado, false);
+  });
+
+  it('rechaza rangos, precisiones o limites decimales inconsistentes', () => {
+    assert.throws(() => generarFronterasNumericasAvanzadas({ min: 50, max: 10 }), RangeError);
+    assert.throws(() => generarFronterasNumericasAvanzadas({ min: 1.5, max: 5 }), RangeError);
+    assert.throws(
+      () => generarFronterasNumericasAvanzadas({ min: 0, max: 10, precisionDecimales: 12 }),
+      RangeError
+    );
+    assert.throws(() => generarFronterasNumericasAvanzadas({ min: Number.NaN, max: 5 }), RangeError);
+  });
+});
+
+describe('generador-datos · Vectores de entrada hostil sanitizados (BVA/Fuzzing)', () => {
+  it('genera vectores reproducibles, inocuos y con desbordamiento exacto maxLongitud+1', () => {
+    const a = generarVectoresEntradaHostil({ maxLongitud: 120, semilla: 'sec-2026' });
+    const b = generarVectoresEntradaHostil({ maxLongitud: 120, semilla: 'sec-2026' });
+    const c = generarVectoresEntradaHostil({ maxLongitud: 120, semilla: 'otra-semilla' });
+
+    assert.deepEqual(a, b);
+    assert.ok(a.length >= 15);
+    assert.ok(a.every((v) => v.inocuo === true && v.longitud === v.valor.length));
+
+    const sobreMaxA = a.find((v) => v.id === 'sobre-longitud-maxima');
+    const sobreMaxC = c.find((v) => v.id === 'sobre-longitud-maxima');
+    assert.equal(sobreMaxA.longitud, 121);
+    assert.notEqual(sobreMaxA.valor, sobreMaxC.valor);
+
+    const nfd = a.find((v) => v.id === 'unicode-nfd-descompuesto');
+    assert.notEqual(nfd.valor, nfd.valor.normalize('NFC'));
+    assert.equal(a.some((v) => /DROP\s+TABLE|<script/i.test(v.valor)), false);
+  });
+
+  it('filtra por categorias solicitadas y valida parametros invalidos', () => {
+    const soloRutasYProto = generarVectoresEntradaHostil({
+      categorias: ['ruta', 'prototipo'],
+    });
+    assert.equal(soloRutasYProto.length, 3);
+    assert.ok(soloRutasYProto.every((v) => v.categoria === 'ruta' || v.categoria === 'prototipo'));
+
+    assert.throws(() => generarVectoresEntradaHostil({ maxLongitud: 0 }), RangeError);
+    assert.throws(() => generarVectoresEntradaHostil({ categorias: [] }), TypeError);
+    assert.throws(() => generarVectoresEntradaHostil({ categorias: ['inexistente'] }), RangeError);
+  });
+});
+
+describe('generador-datos · Limites de calendario y zonas horarias (America/Mazatlan)', () => {
+  it('cubre años bisiestos validos/seculares e invalida 1900-02-29 y meses imposibles', () => {
+    const casos = generarFechasLimiteCalendario({
+      anioBase: 2026,
+      zonaHoraria: 'America/Mazatlan',
+    });
+    const porId = new Map(casos.map((c) => [c.id, c]));
+
+    assert.equal(porId.get('bisiesto-valido-div-4').validoEsperado, true);
+    assert.equal(porId.get('bisiesto-valido-div-4').esAnioBisiesto, true);
+    assert.match(porId.get('bisiesto-valido-div-4').valor, /^2028-02-29/);
+
+    assert.equal(porId.get('bisiesto-secular-valido-400').validoEsperado, true);
+    assert.equal(porId.get('bisiesto-secular-valido-400').esAnioBisiesto, true);
+
+    assert.equal(porId.get('bisiesto-secular-invalido-100').validoEsperado, false);
+    assert.equal(porId.get('bisiesto-secular-invalido-100').esAnioBisiesto, false);
+
+    assert.equal(porId.get('bisiesto-anio-comun-invalido').valor, '2026-02-29');
+    assert.equal(porId.get('bisiesto-anio-comun-invalido').validoEsperado, false);
+
+    assert.equal(porId.get('dia-31-mes-30-invalido').validoEsperado, false);
+    assert.equal(porId.get('mes-13-invalido').validoEsperado, false);
+  });
+
+  it('detecta desfases de dia y año entre America/Mazatlan (UTC-7) y UTC', () => {
+    const mazatlan = generarFechasLimiteCalendario({
+      anioBase: 2026,
+      zonaHoraria: 'America/Mazatlan',
+    });
+    const porIdMaz = new Map(mazatlan.map((c) => [c.id, c]));
+
+    const corteNocturno = porIdMaz.get('corte-nocturno-local-vs-utc');
+    assert.equal(corteNocturno.fechaLocal, '2026-11-17');
+    assert.equal(corteNocturno.horaLocal, '20:30:00');
+    assert.equal(corteNocturno.fechaUtc, '2026-11-18');
+    assert.equal(corteNocturno.desfaseDiaUtc, true);
+    assert.equal(corteNocturno.desplazamientoZona, 'GMT-7');
+
+    const cruceAnio = porIdMaz.get('inicio-anio-utc-madrugada');
+    assert.equal(cruceAnio.fechaLocal, '2025-12-31');
+    assert.equal(cruceAnio.fechaUtc, '2026-01-01');
+    assert.equal(cruceAnio.desfaseDiaUtc, true);
+
+    const soloValidasUtc = generarFechasLimiteCalendario({
+      anioBase: 2026,
+      zonaHoraria: 'UTC',
+      incluirInvalidas: false,
+    });
+    assert.equal(soloValidasUtc.every((c) => c.validoEsperado === true), true);
+    const corteUtc = soloValidasUtc.find((c) => c.id === 'corte-nocturno-local-vs-utc');
+    assert.equal(corteUtc.desfaseDiaUtc, false);
+  });
+
+  it('rechaza años fuera de rango y zonas horarias IANA invalidas', () => {
+    assert.throws(() => generarFechasLimiteCalendario({ anioBase: 1850 }), RangeError);
+    assert.throws(() => generarFechasLimiteCalendario({ zonaHoraria: 'Mars/Olympus' }), RangeError);
+    assert.throws(() => generarFechasLimiteCalendario({ zonaHoraria: '' }), TypeError);
   });
 });
