@@ -3,6 +3,9 @@ export {
   crearGeneradorDeterminista,
   generarValoresLimiteTexto,
   generarValoresLimiteEntero,
+  generarFronterasNumericasAvanzadas,
+  generarVectoresEntradaHostil,
+  generarFechasLimiteCalendario,
   generarCredencialesPrueba,
   generarPayloadTarea,
 } from './generador-datos.js';
