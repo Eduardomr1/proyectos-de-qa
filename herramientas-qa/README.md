@@ -7,7 +7,7 @@
 
 Biblioteca modular y herramienta de línea de comandos (CLI) construida exclusivamente sobre APIs nativas de **Node.js 22** (`node:crypto`, `node:test`, `node:assert/strict`, `node:fs`) con **cero dependencias externas**, diseñada para estandarizar ocho pilares críticos de automatización QA e Ingeniería de Confiabilidad:
 
-1. **Generación Determinista de Datos y Análisis de Valores Límite (BVA / EP):** Semillas reproducibles mediante `SHA-256` + `Mulberry32` para replicar fallos de CI exactamente iguales en entorno local.
+1. **Generación Determinista de Datos y Análisis de Valores Límite (BVA / EP):** Semillas reproducibles mediante `SHA-256` + `Mulberry32` para replicar fallos de CI exactamente iguales en entorno local, junto con fronteras numéricas IEEE-754 (`-0`, `0.1+0.2`, `MAX_SAFE_INTEGER`), vectores de entrada hostil sanitizados para regresión (*fuzzing* inocuo) y límites de calendario/zona horaria (años bisiestos y desfases `America/Mazatlan` vs UTC).
 2. **Validación Estricta de Contratos JSON Schema & Presupuestos HTTP SLA:** Detección temprana de deriva de tipos (`0`/`1` frente a `boolean` como en `BUG-006`), propiedades filtradas no documentadas (`additionalProperties: false`) y violaciones de latencia.
 3. **Analizador de Estabilidad de Suites & Flakiness Gate (Playwright JSON & JUnit XML):** Cuantificación de *flip-rate* entre corridas, detección de pruebas que aprueban tras reintento, cálculo de percentiles de duración ($P50, P90, P95, P99$) y compuerta de calidad bloqueante para mantener **0% pruebas intermitentes**.
 4. **Auditor Defensivo de Seguridad API (OWASP API Top 10 · 2023):** Catálogo inmutable de vectores de verificación defensiva (`BOLA`, `Broken Auth`, `BOPLA / Mass Assignment`, `Resource Consumption`, `Injection / Prototype Pollution`), auditor de cabeceras HTTP/CORS y detector de fugas de *stack traces* o errores crudos de SQL.
@@ -98,6 +98,9 @@ node src/cli.js evaluar-rendimiento --archivo ./muestras.json --p95-max 250 --ap
 import {
   crearGeneradorDeterminista,
   generarValoresLimiteTexto,
+  generarFronterasNumericasAvanzadas,
+  generarVectoresEntradaHostil,
+  generarFechasLimiteCalendario,
   validarRespuestaHttp,
   CONTRATOS_GESTOR_TAREAS,
   auditarFugaInformacionError,
@@ -113,6 +116,9 @@ import {
 
 const rng = crearGeneradorDeterminista('semilla-reproducible-2026');
 const fronterasTitulo = generarValoresLimiteTexto({ min: 1, max: 200 });
+const fronterasMonto = generarFronterasNumericasAvanzadas({ min: 0, max: 5000, permitirDecimales: true });
+const vectoresHostiles = generarVectoresEntradaHostil({ maxLongitud: 200, categorias: ['unicode', 'inyeccion'] });
+const fechasLimite = generarFechasLimiteCalendario({ anioBase: 2026, zonaHoraria: 'America/Mazatlan' });
 
 const veredictoContrato = validarRespuestaHttp(
   {
@@ -186,7 +192,7 @@ const reporteMd = formatearReporteRendimientoMarkdown({
 
 | Archivo de Prueba | Módulos y Reglas Verificadas |
 |---|---|
-| `tests/generador-datos.test.js` | Reproducibilidad PRNG por semilla, formato RFC 4122 UUIDv4, fronteras exactas de texto/enteros y fixtures de regresión (`BUG-001`, `BUG-003`, `BUG-004`, `BUG-005`, `BUG-007`). |
+| `tests/generador-datos.test.js` | Reproducibilidad PRNG por semilla, formato RFC 4122 UUIDv4, fronteras exactas de texto/enteros, fronteras numéricas IEEE-754, vectores hostiles sanitizados, límites bisiestos/zona horaria (`America/Mazatlan`) y fixtures de regresión (`BUG-001`, `BUG-003`, `BUG-004`, `BUG-005`, `BUG-007`). |
 | `tests/validador-contratos.test.js` | Tipado estricto (`integer` vs `boolean` en `BUG-006`), `additionalProperties: false`, formatos (`jwt`, `uuid`, `email`, `iso-date-time`), códigos HTTP, `204` vacío y SLO de latencia. |
 | `tests/analizador-estabilidad.test.js` | Interpolación de percentiles $P50\text{–}P99$, normalización recursiva de suites Playwright y JUnit XML, detección de *flip-rate* multicorrida y compuertas CI. |
 | `tests/auditor-seguridad-api.test.js` | Inmutabilidad de las 5 categorías OWASP API 2023, evaluación de cabeceras HTTP/CORS/HSTS y detección de fugas de trazas V8 y errores `SQLITE_ERROR`. |
