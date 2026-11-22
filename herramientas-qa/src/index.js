@@ -54,3 +54,12 @@ export {
   formatearMatrizCombinatoriaMarkdown,
   formatearMatrizCombinatoriaCsv,
 } from './generador-combinatorio.js';
+
+export {
+  parsearMuestrasRendimiento,
+  calcularApdex,
+  analizarRendimiento,
+  evaluarPresupuestoRendimiento,
+  compararRendimientoContraLineaBase,
+  formatearReporteRendimientoMarkdown,
+} from './evaluador-rendimiento.js';
