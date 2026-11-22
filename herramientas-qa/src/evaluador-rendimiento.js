@@ -656,3 +656,364 @@ export function analizarRendimiento(entrada, opciones = {}) {
     apdex,
   };
 }
+
+function esReporteMetricas(valor) {
+  return (
+    esObjetoPlano(valor) &&
+    typeof valor.totalMuestras === 'number' &&
+    esObjetoPlano(valor.latenciaMs) &&
+    typeof valor.latenciaMs.p95 === 'number' &&
+    esObjetoPlano(valor.apdex) &&
+    typeof valor.apdex.puntaje === 'number'
+  );
+}
+
+function obtenerMetricasRendimiento(entrada, opcionesAnalisis) {
+  if (esReporteMetricas(entrada)) {
+    return entrada;
+  }
+  return analizarRendimiento(entrada, opcionesAnalisis);
+}
+
+function validarUmbralNoNegativo(valor, nombre) {
+  if (typeof valor !== 'number' || Number.isNaN(valor) || valor < 0) {
+    throw new RangeError(`${nombre} debe ser un número >= 0 (recibido: ${valor}).`);
+  }
+}
+
+function validarRangoApdex(valor, nombre) {
+  if (typeof valor !== 'number' || !Number.isFinite(valor) || valor < 0 || valor > 1) {
+    throw new RangeError(`${nombre} debe estar entre 0 y 1 (recibido: ${valor}).`);
+  }
+}
+
+/**
+ * Evalúa una compuerta de calidad de rendimiento (SLA / Performance Budget Gate)
+ * validando latencias P95/P99, tasa máxima de errores, Apdex mínimo y throughput mínimo (RPS).
+ *
+ * @param {ReturnType<typeof analizarRendimiento> | string | Array<number | Record<string, unknown>> | Record<string, unknown>} entrada
+ * @param {object} [opciones]
+ * @param {number} [opciones.maxP95Ms=500]
+ * @param {number} [opciones.maxP99Ms=1000]
+ * @param {number} [opciones.maxTasaErroresPorc=1]
+ * @param {number} [opciones.minApdex=0.85]
+ * @param {number} [opciones.minRps=0]
+ * @param {number} [opciones.umbralSatisfaccionMs=500]
+ * @param {number} [opciones.duracionTotalMs]
+ * @param {boolean} [opciones.incluir4xxComoError=true]
+ */
+export function evaluarPresupuestoRendimiento(entrada, opciones = {}) {
+  const {
+    maxP95Ms = 500,
+    maxP99Ms = 1000,
+    maxTasaErroresPorc = 1,
+    minApdex = 0.85,
+    minRps = 0,
+    umbralSatisfaccionMs = 500,
+    duracionTotalMs = undefined,
+    incluir4xxComoError = true,
+  } = opciones;
+
+  validarUmbralNoNegativo(maxP95Ms, 'maxP95Ms');
+  validarUmbralNoNegativo(maxP99Ms, 'maxP99Ms');
+  validarUmbralNoNegativo(maxTasaErroresPorc, 'maxTasaErroresPorc');
+  validarRangoApdex(minApdex, 'minApdex');
+  validarUmbralNoNegativo(minRps, 'minRps');
+
+  const metricas = obtenerMetricasRendimiento(entrada, {
+    umbralSatisfaccionMs,
+    duracionTotalMs,
+    incluir4xxComoError,
+  });
+
+  const infracciones = [];
+
+  if (metricas.totalMuestras === 0) {
+    infracciones.push('No se encontraron muestras de rendimiento válidas para evaluar.');
+  } else {
+    if (metricas.latenciaMs.p95 > maxP95Ms) {
+      infracciones.push(
+        `Latencia P95 (${metricas.latenciaMs.p95} ms) supera el presupuesto máximo (${maxP95Ms} ms).`
+      );
+    }
+    if (metricas.latenciaMs.p99 > maxP99Ms) {
+      infracciones.push(
+        `Latencia P99 (${metricas.latenciaMs.p99} ms) supera el presupuesto máximo (${maxP99Ms} ms).`
+      );
+    }
+    if (metricas.tasaErroresPorc > maxTasaErroresPorc) {
+      infracciones.push(
+        `Tasa de errores (${metricas.tasaErroresPorc}%) excede el máximo permitido (${maxTasaErroresPorc}%).`
+      );
+    }
+    if (metricas.apdex.puntaje < minApdex) {
+      infracciones.push(
+        `Puntaje Apdex (${metricas.apdex.puntaje}) es inferior al mínimo requerido (${minApdex}).`
+      );
+    }
+    if (minRps > 0 && metricas.rps < minRps) {
+      infracciones.push(
+        `Throughput (${metricas.rps} RPS) es inferior al mínimo requerido (${minRps} RPS).`
+      );
+    }
+  }
+
+  return {
+    aprobada: infracciones.length === 0,
+    infracciones,
+    umbrales: {
+      maxP95Ms,
+      maxP99Ms,
+      maxTasaErroresPorc,
+      minApdex,
+      minRps,
+      umbralSatisfaccionMs: metricas.apdex.umbralSatisfaccionMs,
+    },
+    metricas,
+  };
+}
+
+function evaluarDeltaLatencia(metrica, valorBase, valorActual, toleranciaPorc) {
+  const deltaAbsoluto = redondear2(valorActual - valorBase);
+  const deltaPorc =
+    valorBase > 0 ? redondear2((deltaAbsoluto / valorBase) * 100) : valorActual > 0 ? null : 0;
+  const hayRegresion = valorBase > 0 ? deltaPorc > toleranciaPorc : valorActual > 0;
+  const hayMejora = deltaAbsoluto < 0;
+
+  return {
+    metrica,
+    base: valorBase,
+    actual: valorActual,
+    deltaAbsoluto,
+    deltaPorc,
+    tolerancia: toleranciaPorc,
+    hayRegresion,
+    hayMejora,
+  };
+}
+
+/**
+ * Compara métricas actuales contra una línea base para detectar regresiones
+ * de latencia P95/P99 fuera de tolerancia porcentual y caídas en el puntaje Apdex.
+ *
+ * @param {ReturnType<typeof analizarRendimiento> | string | Array<number | Record<string, unknown>> | Record<string, unknown>} actual
+ * @param {ReturnType<typeof analizarRendimiento> | string | Array<number | Record<string, unknown>> | Record<string, unknown>} lineaBase
+ * @param {object} [opciones]
+ * @param {number} [opciones.toleranciaP95Porc=10]
+ * @param {number} [opciones.toleranciaP99Porc=15]
+ * @param {number} [opciones.toleranciaApdex=0.05]
+ * @param {number} [opciones.umbralSatisfaccionMs=500]
+ * @param {number} [opciones.duracionTotalMsActual]
+ * @param {number} [opciones.duracionTotalMsBase]
+ * @param {boolean} [opciones.incluir4xxComoError=true]
+ */
+export function compararRendimientoContraLineaBase(actual, lineaBase, opciones = {}) {
+  const {
+    toleranciaP95Porc = 10,
+    toleranciaP99Porc = 15,
+    toleranciaApdex = 0.05,
+    umbralSatisfaccionMs = 500,
+    duracionTotalMsActual = undefined,
+    duracionTotalMsBase = undefined,
+    incluir4xxComoError = true,
+  } = opciones;
+
+  validarUmbralNoNegativo(toleranciaP95Porc, 'toleranciaP95Porc');
+  validarUmbralNoNegativo(toleranciaP99Porc, 'toleranciaP99Porc');
+  validarRangoApdex(toleranciaApdex, 'toleranciaApdex');
+
+  const metricasActuales = obtenerMetricasRendimiento(actual, {
+    umbralSatisfaccionMs,
+    duracionTotalMs: duracionTotalMsActual,
+    incluir4xxComoError,
+  });
+  const metricasBase = obtenerMetricasRendimiento(lineaBase, {
+    umbralSatisfaccionMs:
+      opciones.umbralSatisfaccionMs ?? metricasActuales.apdex.umbralSatisfaccionMs,
+    duracionTotalMs: duracionTotalMsBase,
+    incluir4xxComoError,
+  });
+
+  const evalP95 = evaluarDeltaLatencia(
+    'p95',
+    metricasBase.latenciaMs.p95,
+    metricasActuales.latenciaMs.p95,
+    toleranciaP95Porc
+  );
+  const evalP99 = evaluarDeltaLatencia(
+    'p99',
+    metricasBase.latenciaMs.p99,
+    metricasActuales.latenciaMs.p99,
+    toleranciaP99Porc
+  );
+
+  const regresiones = [];
+  const mejoras = [];
+
+  for (const ev of [evalP95, evalP99]) {
+    if (ev.hayRegresion) {
+      const sufijoPorc = ev.deltaPorc !== null ? ` (+${ev.deltaPorc}%)` : '';
+      regresiones.push({
+        metrica: ev.metrica,
+        base: ev.base,
+        actual: ev.actual,
+        deltaAbsoluto: ev.deltaAbsoluto,
+        deltaPorc: ev.deltaPorc,
+        tolerancia: ev.tolerancia,
+        detalle: `Regresión en latencia ${ev.metrica.toUpperCase()}: ${ev.base} ms -> ${ev.actual} ms${sufijoPorc}, supera tolerancia de +${ev.tolerancia}%.`,
+      });
+    } else if (ev.hayMejora) {
+      mejoras.push({
+        metrica: ev.metrica,
+        base: ev.base,
+        actual: ev.actual,
+        deltaAbsoluto: ev.deltaAbsoluto,
+        deltaPorc: ev.deltaPorc,
+      });
+    }
+  }
+
+  const deltaApdex = redondear4(metricasActuales.apdex.puntaje - metricasBase.apdex.puntaje);
+  const caidaValor = redondear4(metricasBase.apdex.puntaje - metricasActuales.apdex.puntaje);
+  const caidaApdex = caidaValor > toleranciaApdex;
+
+  if (caidaApdex) {
+    const deltaApdexPorc =
+      metricasBase.apdex.puntaje > 0
+        ? redondear2((deltaApdex / metricasBase.apdex.puntaje) * 100)
+        : null;
+    regresiones.push({
+      metrica: 'apdex',
+      base: metricasBase.apdex.puntaje,
+      actual: metricasActuales.apdex.puntaje,
+      deltaAbsoluto: deltaApdex,
+      deltaPorc: deltaApdexPorc,
+      tolerancia: toleranciaApdex,
+      detalle: `Caída de Apdex: ${metricasBase.apdex.puntaje} -> ${metricasActuales.apdex.puntaje} (-${caidaValor}), supera tolerancia máxima de -${toleranciaApdex}.`,
+    });
+  } else if (deltaApdex > 0) {
+    mejoras.push({
+      metrica: 'apdex',
+      base: metricasBase.apdex.puntaje,
+      actual: metricasActuales.apdex.puntaje,
+      deltaAbsoluto: deltaApdex,
+      deltaPorc:
+        metricasBase.apdex.puntaje > 0
+          ? redondear2((deltaApdex / metricasBase.apdex.puntaje) * 100)
+          : null,
+    });
+  }
+
+  return {
+    sinRegresion: regresiones.length === 0,
+    regresionP95: evalP95.hayRegresion,
+    regresionP99: evalP99.hayRegresion,
+    caidaApdex,
+    regresiones,
+    mejoras,
+    deltas: {
+      p50Ms: redondear2(metricasActuales.latenciaMs.p50 - metricasBase.latenciaMs.p50),
+      p95Ms: evalP95.deltaAbsoluto,
+      p95Porc: evalP95.deltaPorc,
+      p99Ms: evalP99.deltaAbsoluto,
+      p99Porc: evalP99.deltaPorc,
+      apdex: deltaApdex,
+      rps: redondear2(metricasActuales.rps - metricasBase.rps),
+      tasaErroresPorc: redondear2(
+        metricasActuales.tasaErroresPorc - metricasBase.tasaErroresPorc
+      ),
+    },
+    metricasBase,
+    metricasActuales,
+  };
+}
+
+function formatearSigno(numero, unidad = '') {
+  const prefijo = numero > 0 ? '+' : '';
+  return `${prefijo}${numero}${unidad}`;
+}
+
+/**
+ * Formatea un reporte ejecutivo en Markdown a partir de una evaluación de presupuesto
+ * (con comparativa de línea base opcional) o de métricas directas de `analizarRendimiento`.
+ *
+ * @param {ReturnType<typeof evaluarPresupuestoRendimiento> | ReturnType<typeof analizarRendimiento>} entrada
+ * @returns {string}
+ */
+export function formatearReporteRendimientoMarkdown(entrada) {
+  let metricas;
+  let aprobada;
+  let infracciones = [];
+  let comparativaBase = null;
+
+  if (esObjetoPlano(entrada) && esReporteMetricas(entrada.metricas)) {
+    metricas = entrada.metricas;
+    aprobada = Boolean(entrada.aprobada);
+    infracciones = Array.isArray(entrada.infracciones) ? entrada.infracciones : [];
+    comparativaBase = esObjetoPlano(entrada.comparativaBase) ? entrada.comparativaBase : null;
+  } else if (esReporteMetricas(entrada)) {
+    metricas = entrada;
+  } else {
+    throw new TypeError(
+      'Se requiere un resultado de evaluarPresupuestoRendimiento o analizarRendimiento para formatear Markdown.'
+    );
+  }
+
+  const titulo =
+    aprobada === undefined
+      ? '## Reporte de Rendimiento QA'
+      : `## Compuerta de Rendimiento QA: ${aprobada ? 'APROBADA' : 'RECHAZADA'}`;
+
+  const { latenciaMs: lat, apdex } = metricas;
+  const filas = [
+    titulo,
+    '',
+    '| Indicador | Valor |',
+    '|---|---:|',
+    `| **Muestras totales** | ${metricas.totalMuestras} (${metricas.exitosas} OK / ${metricas.fallidas} error) |`,
+    `| **Throughput (RPS)** | **${metricas.rps} req/s** |`,
+    `| **Tasa de errores** | **${metricas.tasaErroresPorc}%** |`,
+    `| **Apdex Score (T=${apdex.umbralSatisfaccionMs} ms)** | **${apdex.puntaje}** (${apdex.clasificacion}: ${apdex.satisfechas}S / ${apdex.toleradas}T / ${apdex.frustradas}F) |`,
+    '',
+    '### Distribución de Latencias (ms)',
+    '',
+    '| Mínimo | P50 | P90 | P95 | P99 | Máximo | Promedio | Desv. Estándar | CV |',
+    '|---:|---:|---:|---:|---:|---:|---:|---:|---:|',
+    `| ${lat.minimo} | ${lat.p50} | ${lat.p90} | **${lat.p95}** | **${lat.p99}** | ${lat.maximo} | ${lat.promedio} | ${lat.desviacionEstandar} | ${lat.coeficienteVariacionPorc}% |`,
+  ];
+
+  if (comparativaBase) {
+    const { deltas, sinRegresion, regresiones } = comparativaBase;
+    const p95PorcTxt = deltas.p95Porc !== null ? ` (${formatearSigno(deltas.p95Porc, '%')})` : '';
+    const p99PorcTxt = deltas.p99Porc !== null ? ` (${formatearSigno(deltas.p99Porc, '%')})` : '';
+
+    filas.push(
+      '',
+      `### Comparativa contra Línea Base: ${sinRegresion ? 'SIN REGRESIÓN' : 'REGRESIÓN DETECTADA'}`,
+      '',
+      '| Métrica | Delta |',
+      '|---|---:|',
+      `| **P50** | ${formatearSigno(deltas.p50Ms, ' ms')} |`,
+      `| **P95** | ${formatearSigno(deltas.p95Ms, ' ms')}${p95PorcTxt} |`,
+      `| **P99** | ${formatearSigno(deltas.p99Ms, ' ms')}${p99PorcTxt} |`,
+      `| **Apdex** | ${formatearSigno(deltas.apdex)} |`,
+      `| **RPS** | ${formatearSigno(deltas.rps, ' req/s')} |`
+    );
+
+    if (Array.isArray(regresiones) && regresiones.length > 0) {
+      filas.push('', '#### Regresiones Detectadas');
+      for (const reg of regresiones) {
+        filas.push(`- ${reg.detalle}`);
+      }
+    }
+  }
+
+  if (infracciones.length > 0) {
+    filas.push('', '### Infracciones Detectadas');
+    for (const inf of infracciones) {
+      filas.push(`- ${inf}`);
+    }
+  }
+
+  return filas.join('\n');
+}
