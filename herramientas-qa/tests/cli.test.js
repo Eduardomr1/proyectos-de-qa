@@ -237,4 +237,114 @@ describe('cli · Integracion de linea de comandos herramientas-qa', () => {
       rmSync(dirTemporal, { recursive: true, force: true });
     }
   });
+
+  it('ejecuta matriz-pairwise (JSON, CSV, Markdown) y valida la salida con auditar-pares', () => {
+    const dirTemporal = mkdtempSync(join(tmpdir(), 'herramientas-qa-pairwise-'));
+    try {
+      const modeloConRestricciones = {
+        parametros: {
+          navegador: ['chromium', 'firefox', 'safari'],
+          so: ['linux', 'windows', 'macos'],
+          tema: ['claro', 'oscuro'],
+        },
+        restricciones: [
+          { navegador: 'safari', so: 'linux' },
+          { navegador: 'safari', so: 'windows' },
+        ],
+      };
+      const archivoModelo = join(dirTemporal, 'modelo.json');
+      const archivoMatriz = join(dirTemporal, 'matriz.json');
+      const archivoSuiteIncompleta = join(dirTemporal, 'suite-incompleta.json');
+      const archivoCasosInvalidos = join(dirTemporal, 'casos-invalidos.json');
+
+      writeFileSync(archivoModelo, JSON.stringify(modeloConRestricciones), 'utf8');
+      writeFileSync(
+        archivoSuiteIncompleta,
+        JSON.stringify([
+          { navegador: 'chromium', so: 'linux', tema: 'claro' },
+          { navegador: 'safari', so: 'windows', tema: 'oscuro' },
+        ]),
+        'utf8'
+      );
+      writeFileSync(archivoCasosInvalidos, JSON.stringify({ invalido: true }), 'utf8');
+
+      // 1. Generacion JSON desde archivo con semilla reproducible
+      const genJson = correrCli([
+        'matriz-pairwise',
+        '--archivo',
+        archivoModelo,
+        '--semilla',
+        'cli-seed-2026',
+      ]);
+      assert.equal(genJson.status, 0);
+      const matriz = JSON.parse(genJson.stdout);
+      assert.equal(matriz.estadisticas.coberturaParesPorc, 100);
+      assert.equal(matriz.estadisticas.paresExcluidosPorRestriccion, 2);
+      writeFileSync(archivoMatriz, genJson.stdout, 'utf8');
+
+      // 2. Exportacion CSV y Markdown desde --modelo inline
+      const inlineModelo = JSON.stringify({ metodo: ['GET', 'POST'], formato: ['json', 'xml'] });
+      const genCsv = correrCli(['matriz-pairwise', '--modelo', inlineModelo, '--formato', 'csv']);
+      assert.equal(genCsv.status, 0);
+      assert.match(genCsv.stdout, /^metodo,formato\r?\n/);
+
+      const genMd = correrCli([
+        'matriz-pairwise',
+        '--archivo',
+        archivoModelo,
+        '--formato',
+        'markdown',
+      ]);
+      assert.equal(genMd.status, 0);
+      assert.match(genMd.stdout, /Matriz de Pruebas Combinatorias/);
+
+      // 3. Compuerta auditar-pares aprueba la matriz generada con codigo 0
+      const gateOk = correrCli([
+        'auditar-pares',
+        '--modelo',
+        archivoModelo,
+        '--casos',
+        archivoMatriz,
+        '--sin-duplicados',
+      ]);
+      assert.equal(gateOk.status, 0);
+      const parsedGateOk = JSON.parse(gateOk.stdout);
+      assert.equal(parsedGateOk.aprobada, true);
+      assert.equal(parsedGateOk.evaluacion.coberturaParesPorc, 100);
+
+      // 4. Compuerta auditar-pares rechaza suite incompleta con violacion y emite Markdown
+      const gateFail = correrCli([
+        'auditar-pares',
+        '--modelo',
+        archivoModelo,
+        '--casos',
+        archivoSuiteIncompleta,
+        '--min-cobertura',
+        '100',
+        '--markdown',
+      ]);
+      assert.equal(gateFail.status, 1);
+      assert.match(gateFail.stdout, /Compuerta Combinatoria QA: RECHAZADA/);
+
+      // 5. Diagnosticos en stderr ante argumentos o formatos invalidos
+      assert.equal(correrCli(['matriz-pairwise']).status, 1);
+      assert.equal(
+        correrCli(['matriz-pairwise', '--archivo', archivoModelo, '--formato', 'yaml']).status,
+        1
+      );
+      assert.equal(correrCli(['auditar-pares', '--modelo', archivoModelo]).status, 1);
+      assert.equal(
+        correrCli([
+          'auditar-pares',
+          '--modelo',
+          archivoModelo,
+          '--casos',
+          archivoCasosInvalidos,
+        ]).status,
+        1
+      );
+    } finally {
+      rmSync(dirTemporal, { recursive: true, force: true });
+    }
+  });
 });

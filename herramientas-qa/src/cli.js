@@ -18,7 +18,26 @@ import {
   evaluarCompuertaCobertura,
   compararCoberturaContraLineaBase,
   formatearResumenCoberturaMarkdown,
+  generarMatrizPairwise,
+  evaluarCompuertaCombinatoria,
+  formatearMatrizCombinatoriaMarkdown,
+  formatearMatrizCombinatoriaCsv,
 } from './index.js';
+
+function extraerDefinicionModelo(datos) {
+  if (datos && typeof datos === 'object' && !Array.isArray(datos) && Object.hasOwn(datos, 'parametros')) {
+    return {
+      parametros: datos.parametros,
+      restricciones: datos.restricciones ?? [],
+      casosSemilla: datos.casosSemilla ?? [],
+    };
+  }
+  return {
+    parametros: datos,
+    restricciones: [],
+    casosSemilla: [],
+  };
+}
 
 function leerOpcion(args, bandera, porDefecto = undefined) {
   const idx = args.indexOf(bandera);
@@ -57,6 +76,12 @@ Comandos disponibles:
 
   auditar-cobertura --archivo <lcov.info> [--min-lineas N] [--min-ramas N] [--base <base.lcov.info>] [--markdown]
       Audita cobertura LCOV, verifica regresiones contra linea base y evalua la compuerta CI.
+
+  matriz-pairwise [--archivo <modelo.json>] [--modelo '<json>'] [--formato json|markdown|csv] [--semilla <seed>]
+      Genera matriz minima de pruebas combinatorias 2-way (Pairwise / IPO) con restricciones.
+
+  auditar-pares --modelo <modelo.json> --casos <suite.json> [--min-cobertura N] [--max-casos N] [--sin-duplicados] [--markdown]
+      Audita cobertura de pares 2-way, restricciones y presupuesto de casos en una suite CI.
 `;
   process.stdout.write(texto);
 }
@@ -204,6 +229,87 @@ export function ejecutarCli(argv = process.argv.slice(2)) {
       }
 
       return aprobadaTotal ? 0 : 1;
+    }
+
+    case 'matriz-pairwise': {
+      const rutaArchivo = leerOpcion(argv, '--archivo');
+      const modeloInline = leerOpcion(argv, '--modelo');
+      const formato = (leerOpcion(argv, '--formato', 'json') ?? 'json').toLowerCase();
+      const semilla = leerOpcion(argv, '--semilla');
+
+      if (!rutaArchivo && !modeloInline) {
+        process.stderr.write('Error: se requiere especificar --archivo <modelo.json> o --modelo "<json>".\n');
+        return 1;
+      }
+      if (!['json', 'markdown', 'csv'].includes(formato)) {
+        process.stderr.write(`Error: formato no soportado "${formato}". Usa json, markdown o csv.\n`);
+        return 1;
+      }
+
+      const textoJson = modeloInline ?? readFileSync(resolve(rutaArchivo), 'utf8');
+      const { parametros, restricciones, casosSemilla } = extraerDefinicionModelo(JSON.parse(textoJson));
+      const resultado = generarMatrizPairwise(parametros, {
+        restricciones,
+        casosSemilla,
+        semilla,
+      });
+
+      if (formato === 'markdown') {
+        process.stdout.write(`${formatearMatrizCombinatoriaMarkdown(resultado)}\n`);
+      } else if (formato === 'csv') {
+        process.stdout.write(
+          `${formatearMatrizCombinatoriaCsv(resultado.casos, resultado.ordenParametros)}\n`
+        );
+      } else {
+        process.stdout.write(`${JSON.stringify(resultado, null, 2)}\n`);
+      }
+      return 0;
+    }
+
+    case 'auditar-pares': {
+      const rutaModelo = leerOpcion(argv, '--modelo');
+      const rutaCasos = leerOpcion(argv, '--casos');
+      if (!rutaModelo || !rutaCasos) {
+        process.stderr.write('Error: se requieren --modelo <modelo.json> y --casos <suite.json>.\n');
+        return 1;
+      }
+
+      const minCobertura = Number.parseFloat(leerOpcion(argv, '--min-cobertura', '100'));
+      const maxCasosCrudo = leerOpcion(argv, '--max-casos');
+      const maxCasos = maxCasosCrudo !== undefined ? Number.parseInt(maxCasosCrudo, 10) : Infinity;
+      const permitirDuplicados = !argv.includes('--sin-duplicados');
+      const formatoMarkdown = argv.includes('--markdown');
+
+      const { parametros, restricciones } = extraerDefinicionModelo(
+        JSON.parse(readFileSync(resolve(rutaModelo), 'utf8'))
+      );
+      const entradaCasos = JSON.parse(readFileSync(resolve(rutaCasos), 'utf8'));
+      const listaCasos = Array.isArray(entradaCasos)
+        ? entradaCasos
+        : Array.isArray(entradaCasos?.casos)
+          ? entradaCasos.casos
+          : null;
+
+      if (!listaCasos) {
+        process.stderr.write(
+          'Error: el archivo --casos debe contener un arreglo JSON o un objeto con la propiedad "casos".\n'
+        );
+        return 1;
+      }
+
+      const compuerta = evaluarCompuertaCombinatoria(parametros, listaCasos, {
+        restricciones,
+        minCoberturaParesPorc: minCobertura,
+        maxCasos,
+        permitirDuplicados,
+      });
+
+      if (formatoMarkdown) {
+        process.stdout.write(`${formatearMatrizCombinatoriaMarkdown(compuerta)}\n`);
+      } else {
+        process.stdout.write(`${JSON.stringify(compuerta, null, 2)}\n`);
+      }
+      return compuerta.aprobada ? 0 : 1;
     }
 
     default:
