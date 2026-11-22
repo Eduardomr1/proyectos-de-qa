@@ -5,7 +5,7 @@
 [![Dependencies](https://img.shields.io/badge/Dependencies-0%20(Zero%20Supply--Chain%20Risk)-059669)](#)
 [![Test Runner](https://img.shields.io/badge/Runner-node%3Atest%20(100%25%20Pass)-2563eb)](#)
 
-Biblioteca modular y herramienta de línea de comandos (CLI) construida exclusivamente sobre APIs nativas de **Node.js 22** (`node:crypto`, `node:test`, `node:assert/strict`, `node:fs`) con **cero dependencias externas**, diseñada para estandarizar siete pilares críticos de automatización QA e Ingeniería de Confiabilidad:
+Biblioteca modular y herramienta de línea de comandos (CLI) construida exclusivamente sobre APIs nativas de **Node.js 22** (`node:crypto`, `node:test`, `node:assert/strict`, `node:fs`) con **cero dependencias externas**, diseñada para estandarizar ocho pilares críticos de automatización QA e Ingeniería de Confiabilidad:
 
 1. **Generación Determinista de Datos y Análisis de Valores Límite (BVA / EP):** Semillas reproducibles mediante `SHA-256` + `Mulberry32` para replicar fallos de CI exactamente iguales en entorno local.
 2. **Validación Estricta de Contratos JSON Schema & Presupuestos HTTP SLA:** Detección temprana de deriva de tipos (`0`/`1` frente a `boolean` como en `BUG-006`), propiedades filtradas no documentadas (`additionalProperties: false`) y violaciones de latencia.
@@ -14,6 +14,7 @@ Biblioteca modular y herramienta de línea de comandos (CLI) construida exclusiv
 5. **Auditoría de Accesibilidad Web (WCAG 2.1 AA) y Contraste de Color:** Algoritmo matemático de luminancia relativa y ratio de contraste ($L_1 + 0.05 / L_2 + 0.05$) conforme a W3C/WCAG 2.1, auditoría de semántica HTML (`alt` en imágenes, nombres accesibles en botones/enlaces, inputs con labels asociados, orden jerárquico de encabezados `<h1>`-`<h6>`, `lang` en `<html>`, enlaces vacíos o ambiguos) y compuertas de calidad a11y.
 6. **Analizador de Cobertura LCOV & Compuerta de Regresión (*Ratchet Gate*):** Parser nativo de reportes estándar `lcov.info`, agrupación de rangos de líneas descubiertas, evaluación ponderada global y umbrales estrictos para módulos críticos (`auth`, `pagos`), detección de regresiones contra línea base y generación de reportes ejecutivos Markdown para Pull Requests.
 7. **Diseño Combinatorio Pairwise (All-Pairs / IPO) & Compuerta de Cobertura de Pares:** Generador 2-way basado en el algoritmo *In-Parameter-Order (IPO)* con solver de restricciones declarativas y predicados sobre subespacio restringido, soporte de casos semilla obligatorios, auditoría de cobertura de pares en suites existentes y exportación a JSON, Markdown y CSV RFC 4180.
+8. **Evaluador de Carga, Latencia P95/P99, Apdex Score y Regresión de Rendimiento:** Ingesta de muestras JSON, arreglos columnares (`latenciasMs`, `statusHttp`, `timestampMs`) y flujos NDJSON/CSV estilo k6; cálculo de percentiles ($P50\text{–}P99$) reutilizando `calcularPercentil`, throughput (RPS), tasa de errores, desviación estándar, coeficiente de variación, puntaje Apdex $[T, 4T]$, compuerta de presupuesto SLA, detección de regresiones contra línea base y reporte Markdown.
 
 ---
 
@@ -29,6 +30,7 @@ flowchart TB
     Barrel --> A11y["auditor-accesibilidad-web.js<br/>WCAG 2.1 AA & Ratios Contraste<br/>Semantica HTML & Formularios"]
     Barrel --> Cob["analizador-cobertura.js<br/>Parser LCOV + Ratchet Gate<br/>Umbrales Criticos & Markdown"]
     Barrel --> Comb["generador-combinatorio.js<br/>Algoritmo IPO Pairwise + Restricciones<br/>Compuerta 2-way, CSV & Markdown"]
+    Barrel --> Rend["evaluador-rendimiento.js<br/>Percentiles P50-P99, RPS & Apdex<br/>Presupuesto SLA & Regresiones"]
 ```
 
 > 📖 **Justificación arquitectónica:** Consulta [`docs/arquitectura/adr-001-contratos-y-datos-deterministas.md`](../docs/arquitectura/adr-001-contratos-y-datos-deterministas.md).
@@ -83,6 +85,9 @@ node src/cli.js matriz-pairwise --archivo ./modelo-qa.json --formato markdown --
 
 # 10. Auditar cobertura 2-way y restricciones de una suite existente como compuerta CI
 node src/cli.js auditar-pares --modelo ./modelo-qa.json --casos ./suite.json --min-cobertura 100 --sin-duplicados
+
+# 11. Evaluar carga HTTP (JSON o CSV estilo k6), Apdex [T, 4T], presupuesto SLA y regresion contra linea base
+node src/cli.js evaluar-rendimiento --archivo ./muestras.json --p95-max 250 --apdex-t 200 --base ./base.json --markdown
 ```
 
 ---
@@ -101,6 +106,9 @@ import {
   auditarAccesibilidadHtml,
   generarMatrizPairwise,
   evaluarCompuertaCombinatoria,
+  evaluarPresupuestoRendimiento,
+  compararRendimientoContraLineaBase,
+  formatearReporteRendimientoMarkdown,
 } from './src/index.js';
 
 const rng = crearGeneradorDeterminista('semilla-reproducible-2026');
@@ -153,6 +161,23 @@ const restricciones = [
 ];
 const matriz = generarMatrizPairwise(modeloMatriz, { restricciones, semilla: 'ci-2026' });
 const compuertaPares = evaluarCompuertaCombinatoria(modeloMatriz, matriz.casos, { restricciones });
+
+// Evaluacion de carga, latencia P95/P99, Apdex [T, 4T] y regresion contra linea base
+const compuertaPerf = evaluarPresupuestoRendimiento(
+  {
+    latenciasMs: [95, 110, 140, 180, 220],
+    statusHttp: [200, 200, 200, 200, 200],
+    timestampMs: [0, 100, 200, 300, 400],
+  },
+  { maxP95Ms: 250, minApdex: 0.9, umbralSatisfaccionMs: 200 }
+);
+const diffPerf = compararRendimientoContraLineaBase(compuertaPerf.metricas, [100, 115, 130, 150, 190], {
+  umbralSatisfaccionMs: 200,
+});
+const reporteMd = formatearReporteRendimientoMarkdown({
+  ...compuertaPerf,
+  comparativaBase: diffPerf,
+});
 ```
 
 ---
@@ -168,4 +193,5 @@ const compuertaPares = evaluarCompuertaCombinatoria(modeloMatriz, matriz.casos, 
 | `tests/auditor-accesibilidad-web.test.js` | Algoritmo WCAG 2.1 de luminancia relativa y ratio de contraste, validación AA/AAA (normal y grande), detección de `<img>` sin `alt`, `<input>` sin etiqueta/`aria-label`, saltos de jerarquía en encabezados `<h1>`-`<h6>`, falta de atributo `lang` y enlaces vacíos o ambiguos. |
 | `tests/analizador-cobertura.test.js` | Parser LCOV detallado y resumido, agrupación de rangos descubiertos, evaluación ponderada global con umbrales en rutas críticas, comparativa anti-regresión contra línea base y formateo Markdown. |
 | `tests/generador-combinatorio.test.js` | Normalización con tipado estricto, algoritmo IPO Pairwise (matrices simétricas, asimétricas y casos límite), solver de restricciones declarativas/predicados/acopladas, casos semilla, auditoría 2-way, compuerta CI y exportadores Markdown/CSV RFC 4180. |
-| `tests/cli.test.js` | Pruebas de integración en subproceso real (`execFileSync`) verificando salida JSON/CSV/Markdown y códigos de salida POSIX (`0` aprobado / `1` bloqueado) para todos los subcomandos, incluyendo `auditar-a11y`, `calcular-contraste`, `auditar-cobertura`, `matriz-pairwise` y `auditar-pares`. |
+| `tests/evaluador-rendimiento.test.js` | Parsing normalizado de muestras JSON, formatos columnares (`latenciasMs`, `statusHttp`, `timestampMs`), NDJSON y CSV k6; percentiles P50–P99 vía `calcularPercentil`, dispersión (desviación estándar y CV), RPS, Apdex `[T, 4T]` con fallos HTTP frustrados, compuerta SLA, regresiones contra línea base y reporte Markdown. |
+| `tests/cli.test.js` | Pruebas de integración en subproceso real (`execFileSync`) verificando salida JSON/CSV/Markdown y códigos de salida POSIX (`0` aprobado / `1` bloqueado) para todos los subcomandos, incluyendo `auditar-a11y`, `calcular-contraste`, `auditar-cobertura`, `matriz-pairwise`, `auditar-pares` y `evaluar-rendimiento`. |
