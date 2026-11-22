@@ -1,7 +1,7 @@
 {
   "name": "@eduardomr1/herramientas-qa",
   "version": "1.0.0",
-  "description": "Kit de ingenieria QA sin dependencias externas para Node.js 22: generacion determinista de valores limite (BVA/EP), validacion de contratos JSON Schema/HTTP, analisis de flakiness en suites E2E y auditoria defensiva OWASP API Top 10.",
+  "description": "Kit de ingenieria QA sin dependencias externas para Node.js 22: generacion determinista de valores limite (BVA/EP), diseno combinatorio Pairwise (IPO), validacion de contratos JSON Schema/HTTP, analisis de flakiness, auditoria OWASP API Top 10, accesibilidad WCAG 2.1 AA y cobertura LCOV.",
   "type": "module",
   "main": "./src/index.js",
   "bin": {
@@ -18,9 +18,13 @@
     "qa",
     "testing",
     "boundary-value-analysis",
+    "pairwise",
+    "combinatorial-testing",
     "contract-testing",
     "flaky-tests",
     "owasp-api-top-10",
+    "wcag",
+    "lcov",
     "playwright",
     "nodejs"
   ],
