@@ -44,3 +44,13 @@ export {
   compararCoberturaContraLineaBase,
   formatearResumenCoberturaMarkdown,
 } from './analizador-cobertura.js';
+
+export {
+  normalizarModeloCombinatorio,
+  validarRestriccionesCaso,
+  generarMatrizPairwise,
+  evaluarCoberturaPares,
+  evaluarCompuertaCombinatoria,
+  formatearMatrizCombinatoriaMarkdown,
+  formatearMatrizCombinatoriaCsv,
+} from './generador-combinatorio.js';
