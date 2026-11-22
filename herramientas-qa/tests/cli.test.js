@@ -29,6 +29,7 @@ describe('cli · Integracion de linea de comandos herramientas-qa', () => {
     assert.equal(res.status, 0);
     assert.match(res.stdout, /herramientas-qa/);
     assert.match(res.stdout, /validar-contrato/);
+    assert.match(res.stdout, /evaluar-rendimiento/);
   });
 
   it('exporta JSON valido para limites-texto, credenciales y vectores-owasp', () => {
@@ -343,6 +344,136 @@ describe('cli · Integracion de linea de comandos herramientas-qa', () => {
         ]).status,
         1
       );
+    } finally {
+      rmSync(dirTemporal, { recursive: true, force: true });
+    }
+  });
+
+  it('ejecuta evaluar-rendimiento con JSON, CSV estilo k6, linea base y salida Markdown', () => {
+    const dirTemporal = mkdtempSync(join(tmpdir(), 'herramientas-qa-perf-'));
+    try {
+      const archivoBase = join(dirTemporal, 'base.json');
+      const archivoActualOk = join(dirTemporal, 'actual-ok.json');
+      const archivoRegresion = join(dirTemporal, 'regresion.json');
+      const archivoCsvK6 = join(dirTemporal, 'k6-metrics.csv');
+
+      writeFileSync(
+        archivoBase,
+        JSON.stringify({
+          latenciasMs: [90, 100, 110, 120, 130, 140, 150, 160, 170, 180],
+          statusHttp: [200, 200, 200, 200, 200, 200, 200, 200, 200, 200],
+          timestampMs: [0, 100, 200, 300, 400, 500, 600, 700, 800, 1000],
+        }),
+        'utf8'
+      );
+
+      writeFileSync(
+        archivoActualOk,
+        JSON.stringify({
+          latenciasMs: [85, 95, 105, 115, 125, 135, 145, 155, 165, 175],
+          timestampMs: [0, 100, 200, 300, 400, 500, 600, 700, 800, 1000],
+        }),
+        'utf8'
+      );
+
+      // Cumple presupuesto amplio (P95 <= 300), pero regresa fuerte vs linea base (P95 175.5 -> 265.5)
+      writeFileSync(
+        archivoRegresion,
+        JSON.stringify({
+          latenciasMs: [120, 140, 160, 180, 200, 220, 240, 250, 260, 270],
+          timestampMs: [0, 100, 200, 300, 400, 500, 600, 700, 800, 1000],
+        }),
+        'utf8'
+      );
+
+      writeFileSync(
+        archivoCsvK6,
+        [
+          'metric_name,timestamp,metric_value,expected_response,status,url',
+          'http_req_duration,1700000000,75,true,200,/api/tasks',
+          'http_req_duration,1700000001,110,true,200,/api/tasks',
+          'http_req_duration,1700000002,140,true,200,/api/tasks',
+        ].join('\n'),
+        'utf8'
+      );
+
+      // 1. JSON valido contra linea base aprueba con codigo 0
+      const okJson = correrCli([
+        'evaluar-rendimiento',
+        '--archivo',
+        archivoActualOk,
+        '--p95-max',
+        '250',
+        '--apdex-t',
+        '200',
+        '--base',
+        archivoBase,
+      ]);
+      assert.equal(okJson.status, 0);
+      const resOk = JSON.parse(okJson.stdout);
+      assert.equal(resOk.aprobada, true);
+      assert.equal(resOk.comparativaBase.sinRegresion, true);
+      assert.equal(resOk.metricas.apdex.puntaje, 1);
+
+      // 2. CSV estilo k6 aprueba con codigo 0
+      const okCsv = correrCli([
+        'evaluar-rendimiento',
+        '--archivo',
+        archivoCsvK6,
+        '--p95-max',
+        '200',
+        '--apdex-t',
+        '150',
+      ]);
+      assert.equal(okCsv.status, 0);
+      const resCsv = JSON.parse(okCsv.stdout);
+      assert.equal(resCsv.aprobada, true);
+      assert.equal(resCsv.metricas.totalMuestras, 3);
+
+      // 3. Regresion contra linea base bloquea con codigo 1 y emite Markdown detallado
+      const regFail = correrCli([
+        'evaluar-rendimiento',
+        '--archivo',
+        archivoRegresion,
+        '--p95-max',
+        '300',
+        '--apdex-t',
+        '200',
+        '--base',
+        archivoBase,
+        '--markdown',
+      ]);
+      assert.equal(regFail.status, 1);
+      assert.match(regFail.stdout, /Compuerta de Rendimiento QA: RECHAZADA/);
+      assert.match(regFail.stdout, /REGRESIÓN DETECTADA/);
+
+      // 4. Incumplimiento de presupuesto directo falla con codigo 1
+      const slaFail = correrCli([
+        'evaluar-rendimiento',
+        '--archivo',
+        archivoRegresion,
+        '--p95-max',
+        '150',
+        '--apdex-t',
+        '150',
+      ]);
+      assert.equal(slaFail.status, 1);
+      assert.equal(JSON.parse(slaFail.stdout).aprobada, false);
+
+      // 5. Diagnosticos en stderr ante argumentos faltantes o no numericos
+      const sinArchivo = correrCli(['evaluar-rendimiento']);
+      assert.equal(sinArchivo.status, 1);
+      assert.match(sinArchivo.stderr, /--archivo/);
+
+      const flagInvalido = correrCli([
+        'evaluar-rendimiento',
+        '--archivo',
+        archivoActualOk,
+        '--p95-max',
+        'invalido',
+      ]);
+      assert.equal(flagInvalido.status, 1);
+      assert.match(flagInvalido.stderr, /Valor numérico inválido/);
     } finally {
       rmSync(dirTemporal, { recursive: true, force: true });
     }
