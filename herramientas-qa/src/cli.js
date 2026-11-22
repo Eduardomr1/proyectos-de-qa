@@ -22,6 +22,9 @@ import {
   evaluarCompuertaCombinatoria,
   formatearMatrizCombinatoriaMarkdown,
   formatearMatrizCombinatoriaCsv,
+  evaluarPresupuestoRendimiento,
+  compararRendimientoContraLineaBase,
+  formatearReporteRendimientoMarkdown,
 } from './index.js';
 
 function extraerDefinicionModelo(datos) {
@@ -43,6 +46,17 @@ function leerOpcion(args, bandera, porDefecto = undefined) {
   const idx = args.indexOf(bandera);
   if (idx === -1 || idx + 1 >= args.length) return porDefecto;
   return args[idx + 1];
+}
+
+function leerNumeroOpcion(args, bandera, porDefecto = undefined) {
+  const crudo = leerOpcion(args, bandera);
+  if (crudo === undefined) return porDefecto;
+  const limpio = crudo.trim();
+  const numero = limpio === '' ? Number.NaN : Number(limpio);
+  if (!Number.isFinite(numero)) {
+    throw new RangeError(`Valor numérico inválido para ${bandera}: "${crudo}".`);
+  }
+  return numero;
 }
 
 function imprimirAyuda() {
@@ -82,6 +96,9 @@ Comandos disponibles:
 
   auditar-pares --modelo <modelo.json> --casos <suite.json> [--min-cobertura N] [--max-casos N] [--sin-duplicados] [--markdown]
       Audita cobertura de pares 2-way, restricciones y presupuesto de casos en una suite CI.
+
+  evaluar-rendimiento --archivo <muestras.json|csv> [--p95-max N] [--p99-max N] [--max-error N] [--apdex-t N] [--min-apdex N] [--min-rps N] [--base <base.json|csv>] [--markdown]
+      Calcula percentiles P50-P99, RPS, tasa de errores, Apdex [T, 4T], presupuesto SLA y regresion contra linea base.
 `;
   process.stdout.write(texto);
 }
@@ -310,6 +327,66 @@ export function ejecutarCli(argv = process.argv.slice(2)) {
         process.stdout.write(`${JSON.stringify(compuerta, null, 2)}\n`);
       }
       return compuerta.aprobada ? 0 : 1;
+    }
+
+    case 'evaluar-rendimiento': {
+      const rutaArchivo = leerOpcion(argv, '--archivo');
+      if (!rutaArchivo) {
+        process.stderr.write('Error: se requiere especificar --archivo <muestras.json|csv>.\n');
+        return 1;
+      }
+
+      let opciones;
+      try {
+        opciones = {
+          maxP95Ms: leerNumeroOpcion(argv, '--p95-max', 500),
+          maxP99Ms: leerNumeroOpcion(argv, '--p99-max', 1000),
+          maxTasaErroresPorc: leerNumeroOpcion(argv, '--max-error', 1),
+          umbralSatisfaccionMs: leerNumeroOpcion(argv, '--apdex-t', 500),
+          minApdex: leerNumeroOpcion(argv, '--min-apdex', 0.85),
+          minRps: leerNumeroOpcion(argv, '--min-rps', 0),
+          duracionTotalMs: leerNumeroOpcion(argv, '--duracion-ms', undefined),
+          toleranciaP95Porc: leerNumeroOpcion(argv, '--tolerancia-p95', 10),
+          toleranciaP99Porc: leerNumeroOpcion(argv, '--tolerancia-p99', 15),
+          toleranciaApdex: leerNumeroOpcion(argv, '--tolerancia-apdex', 0.05),
+        };
+      } catch (err) {
+        process.stderr.write(`Error: ${err.message}\n`);
+        return 1;
+      }
+
+      const rutaBase = leerOpcion(argv, '--base');
+      const formatoMarkdown = argv.includes('--markdown');
+      const contenido = readFileSync(resolve(rutaArchivo), 'utf8');
+
+      const evaluacion = evaluarPresupuestoRendimiento(contenido, opciones);
+
+      let comparativaBase = null;
+      let pasaRegresion = true;
+      if (rutaBase) {
+        const contenidoBase = readFileSync(resolve(rutaBase), 'utf8');
+        comparativaBase = compararRendimientoContraLineaBase(evaluacion.metricas, contenidoBase, {
+          toleranciaP95Porc: opciones.toleranciaP95Porc,
+          toleranciaP99Porc: opciones.toleranciaP99Porc,
+          toleranciaApdex: opciones.toleranciaApdex,
+          umbralSatisfaccionMs: opciones.umbralSatisfaccionMs,
+        });
+        pasaRegresion = comparativaBase.sinRegresion;
+      }
+
+      const aprobadaTotal = evaluacion.aprobada && pasaRegresion;
+      const resultadoFinal = {
+        ...evaluacion,
+        aprobada: aprobadaTotal,
+        comparativaBase,
+      };
+
+      if (formatoMarkdown) {
+        process.stdout.write(`${formatearReporteRendimientoMarkdown(resultadoFinal)}\n`);
+      } else {
+        process.stdout.write(`${JSON.stringify(resultadoFinal, null, 2)}\n`);
+      }
+      return aprobadaTotal ? 0 : 1;
     }
 
     default:
