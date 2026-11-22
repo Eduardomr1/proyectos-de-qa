@@ -8,6 +8,8 @@
  * y detección de regresiones contra línea base.
  */
 
+import { calcularPercentil } from './analizador-estabilidad.js';
+
 const CLAVES_LATENCIA = [
   'latenciams',
   'latenciasms',
@@ -44,6 +46,10 @@ function esObjetoPlano(valor) {
 
 function redondear2(numero) {
   return Math.round(numero * 100) / 100;
+}
+
+function redondear4(numero) {
+  return Math.round(numero * 10000) / 10000;
 }
 
 function parsearLatenciaNumero(valor, contexto) {
@@ -440,4 +446,213 @@ export function parsearMuestrasRendimiento(entrada) {
   throw new TypeError(
     'Las muestras de rendimiento deben ser un arreglo, un objeto con latenciasMs/muestras o texto JSON/CSV válido.'
   );
+}
+
+function validarNumeroPositivo(valor, nombre) {
+  if (typeof valor !== 'number' || !Number.isFinite(valor) || valor <= 0) {
+    throw new RangeError(`${nombre} debe ser un número finito mayor a 0 (recibido: ${valor}).`);
+  }
+}
+
+function clasificarApdex(puntaje, totalMuestras) {
+  if (totalMuestras === 0) return 'sin-datos';
+  if (puntaje >= 0.94) return 'excelente';
+  if (puntaje >= 0.85) return 'bueno';
+  if (puntaje >= 0.7) return 'aceptable';
+  if (puntaje >= 0.5) return 'pobre';
+  return 'inaceptable';
+}
+
+function evaluarExitoMuestra(muestra, incluir4xxComoError) {
+  if (!incluir4xxComoError && muestra.statusHttp >= 400 && muestra.statusHttp < 500) {
+    return true;
+  }
+  return muestra.exitosa;
+}
+
+function extraerDuracionMetadatos(entrada) {
+  if (esObjetoPlano(entrada) && entrada.duracionTotalMs !== undefined) {
+    validarNumeroPositivo(entrada.duracionTotalMs, 'duracionTotalMs');
+    return entrada.duracionTotalMs;
+  }
+  if (typeof entrada === 'string') {
+    const limpio = entrada.replace(/^\uFEFF/, '').trim();
+    if (limpio.startsWith('{')) {
+      try {
+        const parsed = JSON.parse(limpio);
+        if (esObjetoPlano(parsed) && parsed.duracionTotalMs !== undefined) {
+          validarNumeroPositivo(parsed.duracionTotalMs, 'duracionTotalMs');
+          return parsed.duracionTotalMs;
+        }
+      } catch {
+        return undefined;
+      }
+    }
+  }
+  return undefined;
+}
+
+function calcularVentanaDuracion(muestras, sumaLatencias, duracionTotalMs) {
+  if (duracionTotalMs !== undefined) {
+    validarNumeroPositivo(duracionTotalMs, 'duracionTotalMs');
+    return { duracionVentanaMs: redondear2(duracionTotalMs), fuenteDuracion: 'explicita' };
+  }
+
+  let minTs = Infinity;
+  let maxTs = -Infinity;
+  let conteoTs = 0;
+
+  for (const m of muestras) {
+    if (typeof m.timestampMs === 'number' && Number.isFinite(m.timestampMs)) {
+      if (m.timestampMs < minTs) minTs = m.timestampMs;
+      if (m.timestampMs > maxTs) maxTs = m.timestampMs;
+      conteoTs += 1;
+    }
+  }
+
+  if (conteoTs >= 2 && maxTs > minTs) {
+    return { duracionVentanaMs: redondear2(maxTs - minTs), fuenteDuracion: 'timestamps' };
+  }
+
+  if (sumaLatencias > 0) {
+    return { duracionVentanaMs: redondear2(sumaLatencias), fuenteDuracion: 'latencia-acumulada' };
+  }
+
+  return { duracionVentanaMs: 0, fuenteDuracion: 'sin-datos' };
+}
+
+function calcularApdexDesdeMuestras(muestras, umbralSatisfaccionMs, incluir4xxComoError) {
+  validarNumeroPositivo(umbralSatisfaccionMs, 'umbralSatisfaccionMs');
+  const umbralToleranciaMs = redondear2(umbralSatisfaccionMs * 4);
+
+  let satisfechas = 0;
+  let toleradas = 0;
+  let frustradas = 0;
+
+  for (const muestra of muestras) {
+    const ok = evaluarExitoMuestra(muestra, incluir4xxComoError);
+    if (!ok || muestra.latenciaMs > umbralToleranciaMs) {
+      frustradas += 1;
+    } else if (muestra.latenciaMs <= umbralSatisfaccionMs) {
+      satisfechas += 1;
+    } else {
+      toleradas += 1;
+    }
+  }
+
+  const totalMuestras = muestras.length;
+  const puntaje =
+    totalMuestras > 0 ? redondear4((satisfechas + 0.5 * toleradas) / totalMuestras) : 0;
+
+  return {
+    puntaje,
+    clasificacion: clasificarApdex(puntaje, totalMuestras),
+    umbralSatisfaccionMs,
+    umbralToleranciaMs,
+    totalMuestras,
+    satisfechas,
+    toleradas,
+    frustradas,
+  };
+}
+
+/**
+ * Calcula el puntaje Apdex [T, 4T] de un conjunto de muestras de rendimiento.
+ * Las peticiones fallidas se clasifican siempre como frustradas independientemente de su latencia.
+ *
+ * @param {string | Array<number | Record<string, unknown>> | Record<string, unknown>} entrada
+ * @param {number} [umbralSatisfaccionMs=500]
+ * @param {{ incluir4xxComoError?: boolean }} [opciones]
+ */
+export function calcularApdex(entrada, umbralSatisfaccionMs = 500, opciones = {}) {
+  const { incluir4xxComoError = true } = opciones;
+  const muestras = parsearMuestrasRendimiento(entrada);
+  return calcularApdexDesdeMuestras(muestras, umbralSatisfaccionMs, incluir4xxComoError);
+}
+
+/**
+ * Analiza muestras de carga HTTP calculando percentiles P50-P99 (mediante `calcularPercentil`),
+ * throughput (RPS), tasa de errores, desviación estándar, coeficiente de variación y Apdex Score.
+ *
+ * @param {string | Array<number | Record<string, unknown>> | Record<string, unknown>} entrada
+ * @param {{ umbralSatisfaccionMs?: number, duracionTotalMs?: number, incluir4xxComoError?: boolean }} [opciones]
+ */
+export function analizarRendimiento(entrada, opciones = {}) {
+  const {
+    umbralSatisfaccionMs = 500,
+    duracionTotalMs = extraerDuracionMetadatos(entrada),
+    incluir4xxComoError = true,
+  } = opciones;
+
+  validarNumeroPositivo(umbralSatisfaccionMs, 'umbralSatisfaccionMs');
+  const muestras = parsearMuestrasRendimiento(entrada);
+  const totalMuestras = muestras.length;
+
+  let exitosas = 0;
+  let fallidas = 0;
+  let sumaLatencias = 0;
+  let minimo = totalMuestras > 0 ? Infinity : 0;
+  let maximo = totalMuestras > 0 ? -Infinity : 0;
+  const latencias = new Array(totalMuestras);
+  const erroresPorCodigo = {};
+
+  for (let i = 0; i < totalMuestras; i += 1) {
+    const muestra = muestras[i];
+    const lat = muestra.latenciaMs;
+    latencias[i] = lat;
+    sumaLatencias += lat;
+    if (lat < minimo) minimo = lat;
+    if (lat > maximo) maximo = lat;
+
+    if (evaluarExitoMuestra(muestra, incluir4xxComoError)) {
+      exitosas += 1;
+    } else {
+      fallidas += 1;
+      const claveCodigo = String(muestra.statusHttp);
+      erroresPorCodigo[claveCodigo] = (erroresPorCodigo[claveCodigo] ?? 0) + 1;
+    }
+  }
+
+  const promedioExacto = totalMuestras > 0 ? sumaLatencias / totalMuestras : 0;
+  let sumaCuadrados = 0;
+  for (let i = 0; i < totalMuestras; i += 1) {
+    const diff = latencias[i] - promedioExacto;
+    sumaCuadrados += diff * diff;
+  }
+  const desvExacta = totalMuestras > 0 ? Math.sqrt(sumaCuadrados / totalMuestras) : 0;
+  const cvExacto = promedioExacto > 0 ? desvExacta / promedioExacto : 0;
+
+  const { duracionVentanaMs, fuenteDuracion } = calcularVentanaDuracion(
+    muestras,
+    sumaLatencias,
+    duracionTotalMs
+  );
+  const rps = duracionVentanaMs > 0 ? redondear2(totalMuestras / (duracionVentanaMs / 1000)) : 0;
+  const tasaErroresPorc = totalMuestras > 0 ? redondear2((fallidas / totalMuestras) * 100) : 0;
+
+  const apdex = calcularApdexDesdeMuestras(muestras, umbralSatisfaccionMs, incluir4xxComoError);
+
+  return {
+    totalMuestras,
+    exitosas,
+    fallidas,
+    tasaErroresPorc,
+    erroresPorCodigo,
+    rps,
+    duracionVentanaMs,
+    fuenteDuracion,
+    latenciaMs: {
+      minimo: redondear2(minimo),
+      p50: calcularPercentil(latencias, 50),
+      p90: calcularPercentil(latencias, 90),
+      p95: calcularPercentil(latencias, 95),
+      p99: calcularPercentil(latencias, 99),
+      maximo: redondear2(maximo),
+      promedio: redondear2(promedioExacto),
+      desviacionEstandar: redondear2(desvExacta),
+      coeficienteVariacion: redondear4(cvExacto),
+      coeficienteVariacionPorc: redondear2(cvExacto * 100),
+    },
+    apdex,
+  };
 }
