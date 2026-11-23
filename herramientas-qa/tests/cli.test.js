@@ -1,7 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -30,6 +30,7 @@ describe('cli · Integracion de linea de comandos herramientas-qa', () => {
     assert.match(res.stdout, /herramientas-qa/);
     assert.match(res.stdout, /validar-contrato/);
     assert.match(res.stdout, /evaluar-rendimiento/);
+    assert.match(res.stdout, /auditar-tests/);
   });
 
   it('exporta JSON valido para limites-texto, credenciales y vectores-owasp', () => {
@@ -474,6 +475,121 @@ describe('cli · Integracion de linea de comandos herramientas-qa', () => {
       ]);
       assert.equal(flagInvalido.status, 1);
       assert.match(flagInvalido.stderr, /Valor numérico inválido/);
+    } finally {
+      rmSync(dirTemporal, { recursive: true, force: true });
+    }
+  });
+
+  it('ejecuta auditar-tests con --archivo, --dir, --min-puntaje y salida Markdown', () => {
+    const dirTemporal = mkdtempSync(join(tmpdir(), 'herramientas-qa-tests-cli-'));
+    try {
+      const subDir = join(dirTemporal, 'sub');
+      mkdirSync(subDir, { recursive: true });
+
+      const archivoLimpio = join(dirTemporal, 'limpio.test.js');
+      const archivoDebil = join(subDir, 'debil.spec.ts');
+
+      writeFileSync(
+        archivoLimpio,
+        `
+          describe('Suite limpia CLI', () => {
+            it('valida suma exacta', () => {
+              assert.equal(sumar(10, 5), 15);
+            });
+          });
+        `,
+        'utf8'
+      );
+
+      writeFileSync(
+        archivoDebil,
+        `
+          describe('Suite debil CLI', () => {
+            it('sin aserciones', () => {
+              const x = Math.random();
+              console.log(x);
+            });
+            it('tautologia', () => {
+              expect(true).toBe(true);
+            });
+            it.skip('omitida', () => {
+              expect(sumar(1, 2)).toBe(3);
+            });
+          });
+        `,
+        'utf8'
+      );
+
+      // 1. Archivo individual limpio aprueba con codigo 0
+      const okArchivo = correrCli([
+        'auditar-tests',
+        '--archivo',
+        archivoLimpio,
+        '--min-puntaje',
+        '95',
+      ]);
+      assert.equal(okArchivo.status, 0);
+      const resOk = JSON.parse(okArchivo.stdout);
+      assert.equal(resOk.aprobada, true);
+      assert.equal(resOk.puntajeResiliencia, 100);
+
+      // 2. Directorio con antipatrones bloquea con codigo 1 y emite reporte Markdown
+      const failDir = correrCli([
+        'auditar-tests',
+        '--dir',
+        dirTemporal,
+        '--min-puntaje',
+        '90',
+        '--markdown',
+      ]);
+      assert.equal(failDir.status, 1);
+      assert.match(failDir.stdout, /Compuerta de Calidad de Tests QA: RECHAZADA/);
+      assert.match(failDir.stdout, /prueba-sin-aserciones/);
+      assert.match(failDir.stdout, /tautologia-trivial/);
+
+      // 3. Umbrales personalizados permiten evaluar tolerancias explicitas
+      const tolerante = correrCli([
+        'auditar-tests',
+        '--archivo',
+        archivoDebil,
+        '--min-puntaje',
+        '10',
+        '--max-criticas',
+        '5',
+        '--max-altas',
+        '5',
+        '--max-omitidas',
+        '5',
+        '--max-flaky',
+        '5',
+      ]);
+      assert.equal(tolerante.status, 0);
+      assert.equal(JSON.parse(tolerante.stdout).aprobada, true);
+
+      // 4. Diagnosticos en stderr ante argumentos faltantes, excluyentes o no numericos
+      const sinTarget = correrCli(['auditar-tests']);
+      assert.equal(sinTarget.status, 1);
+      assert.match(sinTarget.stderr, /--archivo .* o --dir/);
+
+      const ambosTargets = correrCli([
+        'auditar-tests',
+        '--archivo',
+        archivoLimpio,
+        '--dir',
+        dirTemporal,
+      ]);
+      assert.equal(ambosTargets.status, 1);
+      assert.match(ambosTargets.stderr, /no ambos/);
+
+      const puntajeInvalido = correrCli([
+        'auditar-tests',
+        '--archivo',
+        archivoLimpio,
+        '--min-puntaje',
+        'abc',
+      ]);
+      assert.equal(puntajeInvalido.status, 1);
+      assert.match(puntajeInvalido.stderr, /Valor numérico inválido/);
     } finally {
       rmSync(dirTemporal, { recursive: true, force: true });
     }
