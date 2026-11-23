@@ -66,3 +66,14 @@ export {
   compararRendimientoContraLineaBase,
   formatearReporteRendimientoMarkdown,
 } from './evaluador-rendimiento.js';
+
+export {
+  REGLAS_CALIDAD_TESTS,
+  tokenizarCodigoTest,
+  extraerBloquesPruebas,
+  auditarCodigoTests,
+  auditarArchivoTests,
+  auditarDirectorioTests,
+  evaluarCompuertaCalidadTests,
+  formatearResumenCalidadTestsMarkdown,
+} from './auditor-calidad-tests.js';
