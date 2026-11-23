@@ -25,6 +25,10 @@ import {
   evaluarPresupuestoRendimiento,
   compararRendimientoContraLineaBase,
   formatearReporteRendimientoMarkdown,
+  auditarArchivoTests,
+  auditarDirectorioTests,
+  evaluarCompuertaCalidadTests,
+  formatearResumenCalidadTestsMarkdown,
 } from './index.js';
 
 function extraerDefinicionModelo(datos) {
@@ -99,6 +103,9 @@ Comandos disponibles:
 
   evaluar-rendimiento --archivo <muestras.json|csv> [--p95-max N] [--p99-max N] [--max-error N] [--apdex-t N] [--min-apdex N] [--min-rps N] [--base <base.json|csv>] [--markdown]
       Calcula percentiles P50-P99, RPS, tasa de errores, Apdex [T, 4T], presupuesto SLA y regresion contra linea base.
+
+  auditar-tests --archivo <file>|--dir <dir> [--min-puntaje N] [--max-criticas N] [--max-altas N] [--max-omitidas N] [--max-only N] [--max-flaky N] [--markdown]
+      Audita calidad y resiliencia de pruebas JS/TS (aserciones vacias, tautologias, omitidas, duplicados y flakiness).
 `;
   process.stdout.write(texto);
 }
@@ -387,6 +394,45 @@ export function ejecutarCli(argv = process.argv.slice(2)) {
         process.stdout.write(`${JSON.stringify(resultadoFinal, null, 2)}\n`);
       }
       return aprobadaTotal ? 0 : 1;
+    }
+
+    case 'auditar-tests': {
+      const rutaArchivo = leerOpcion(argv, '--archivo');
+      const rutaDir = leerOpcion(argv, '--dir');
+      if (!rutaArchivo && !rutaDir) {
+        process.stderr.write('Error: se requiere especificar --archivo <ruta> o --dir <directorio>.\n');
+        return 1;
+      }
+      if (rutaArchivo && rutaDir) {
+        process.stderr.write('Error: especifique solo --archivo o --dir, no ambos simultaneamente.\n');
+        return 1;
+      }
+
+      let opciones;
+      try {
+        opciones = {
+          minPuntaje: leerNumeroOpcion(argv, '--min-puntaje', 80),
+          maxCriticas: leerNumeroOpcion(argv, '--max-criticas', 0),
+          maxAltas: leerNumeroOpcion(argv, '--max-altas', 0),
+          maxOmitidas: leerNumeroOpcion(argv, '--max-omitidas', Infinity),
+          maxExclusivasOnly: leerNumeroOpcion(argv, '--max-only', 0),
+          maxFlakiness: leerNumeroOpcion(argv, '--max-flaky', Infinity),
+        };
+      } catch (err) {
+        process.stderr.write(`Error: ${err.message}\n`);
+        return 1;
+      }
+
+      const formatoMarkdown = argv.includes('--markdown');
+      const reporte = rutaArchivo ? auditarArchivoTests(rutaArchivo) : auditarDirectorioTests(rutaDir);
+      const evaluacion = evaluarCompuertaCalidadTests(reporte, opciones);
+
+      if (formatoMarkdown) {
+        process.stdout.write(`${formatearResumenCalidadTestsMarkdown(evaluacion)}\n`);
+      } else {
+        process.stdout.write(`${JSON.stringify(evaluacion, null, 2)}\n`);
+      }
+      return evaluacion.aprobada ? 0 : 1;
     }
 
     default:
