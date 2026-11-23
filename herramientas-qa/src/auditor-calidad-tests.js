@@ -620,17 +620,24 @@ function leerLlamadaBloque(tokens, idx) {
   const args = dividirArgumentos(tokens, cursor, idxCierraParen);
   if (args.length === 0) return null;
 
+  const esOpcionesObjeto =
+    args[1] !== undefined &&
+    tokens[args[1].inicio]?.tipo === 'puntuacion' &&
+    tokens[args[1].inicio]?.valor === '{' &&
+    tokens[args[1].fin]?.tipo === 'puntuacion' &&
+    tokens[args[1].fin]?.valor === '}';
+
   const esSuite = SUITES_RAIZ.has(raiz) || modificadores.includes('describe');
   const esOnly = raiz.startsWith('f') || modificadores.includes('only');
   const esTodo =
     modificadores.includes('todo') ||
     (!esSuite && args.length === 1) ||
-    (args[1] && tieneOpcionBooleanaVerdadera(tokens, args[1].inicio, args[1].fin, 'todo'));
+    (esOpcionesObjeto && tieneOpcionBooleanaVerdadera(tokens, args[1].inicio, args[1].fin, 'todo'));
   const esSkipped =
     raiz.startsWith('x') ||
     modificadores.includes('skip') ||
     esTodo ||
-    (args[1] && tieneOpcionBooleanaVerdadera(tokens, args[1].inicio, args[1].fin, 'skip'));
+    (esOpcionesObjeto && tieneOpcionBooleanaVerdadera(tokens, args[1].inicio, args[1].fin, 'skip'));
 
   const titulo = extraerTextoEstatico(tokens, args[0].inicio, args[0].fin);
   let cuerpo = null;
