@@ -710,3 +710,768 @@ export function extraerBloquesPruebas(tokens) {
   recorrer(0, tokens.length - 1);
   return { suites, pruebas };
 }
+
+const MATCHERS_IGUALDAD = new Set([
+  'toBe',
+  'toEqual',
+  'toStrictEqual',
+  'eql',
+  'equal',
+  'deepEqual',
+  'deepStrictEqual',
+]);
+
+const MATCHERS_CONSTANTES_BOOLEANAS = new Set([
+  'toBeTruthy',
+  'toBeFalsy',
+  'toBeNull',
+  'toBeUndefined',
+  'toBeDefined',
+]);
+
+const METODOS_ASSERT_IGUALDAD = new Set([
+  'equal',
+  'strictEqual',
+  'deepEqual',
+  'deepStrictEqual',
+]);
+
+const METODOS_ASSERT_DESIGUALDAD = new Set([
+  'notEqual',
+  'notStrictEqual',
+  'notDeepEqual',
+  'notDeepStrictEqual',
+]);
+
+function recortarParentesisExternos(tokens, inicio, fin) {
+  let a = inicio;
+  let b = fin;
+  while (
+    a < b &&
+    tokens[a]?.tipo === 'puntuacion' &&
+    tokens[a]?.valor === '(' &&
+    encontrarCierrePar(tokens, a, '(', ')') === b
+  ) {
+    a += 1;
+    b -= 1;
+  }
+  return { inicio: a, fin: b };
+}
+
+function obtenerLiteralPrimitivo(tokens, rango) {
+  const { inicio, fin } = recortarParentesisExternos(tokens, rango.inicio, rango.fin);
+  if (inicio > fin) return { esLiteral: false };
+
+  if (inicio === fin) {
+    const tk = tokens[inicio];
+    if (tk.tipo === 'numero') {
+      return { esLiteral: true, valor: Number(tk.valor.replaceAll('_', '')), truthy: Number(tk.valor.replaceAll('_', '')) !== 0 };
+    }
+    if (tk.tipo === 'cadena') {
+      return { esLiteral: true, valor: tk.valor, truthy: tk.valor.length > 0 };
+    }
+    if (tk.tipo === 'ident') {
+      if (tk.valor === 'true') return { esLiteral: true, valor: true, truthy: true };
+      if (tk.valor === 'false') return { esLiteral: true, valor: false, truthy: false };
+      if (tk.valor === 'null') return { esLiteral: true, valor: null, truthy: false };
+      if (tk.valor === 'undefined') return { esLiteral: true, valor: undefined, truthy: false };
+    }
+  }
+
+  if (
+    inicio + 1 === fin &&
+    tokens[inicio].tipo === 'puntuacion' &&
+    tokens[inicio].valor === '!' &&
+    tokens[fin].tipo === 'ident'
+  ) {
+    if (tokens[fin].valor === 'false') return { esLiteral: true, valor: true, truthy: true };
+    if (tokens[fin].valor === 'true') return { esLiteral: true, valor: false, truthy: false };
+  }
+
+  return { esLiteral: false };
+}
+
+function tokensEstructuralmenteIguales(tokens, rangoA, rangoB) {
+  const a = recortarParentesisExternos(tokens, rangoA.inicio, rangoA.fin);
+  const b = recortarParentesisExternos(tokens, rangoB.inicio, rangoB.fin);
+  const lenA = a.fin - a.inicio + 1;
+  const lenB = b.fin - b.inicio + 1;
+  if (lenA <= 0 || lenA !== lenB) return false;
+
+  for (let offset = 0; offset < lenA; offset += 1) {
+    const ta = tokens[a.inicio + offset];
+    const tb = tokens[b.inicio + offset];
+    if (ta.tipo !== tb.tipo || ta.valor !== tb.valor) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function crearHallazgo(reglaId, { archivo, linea, columna = 1, tituloPrueba = null, alcance = '', detalleExtra = '' }) {
+  const regla = REGLAS_CALIDAD_TESTS[reglaId];
+  return {
+    regla: regla.id,
+    severidad: regla.severidad,
+    penalizacion: regla.penalizacion,
+    archivo,
+    linea,
+    columna,
+    tituloPrueba,
+    alcance: alcance || null,
+    detalle: detalleExtra ? `${regla.descripcion} ${detalleExtra}` : regla.descripcion,
+    sugerencia: regla.sugerencia,
+  };
+}
+
+function analizarAsercionesEnRango(
+  tokens,
+  inicio,
+  fin,
+  { archivo, tituloPrueba, alcance, helpersAsercion = new Set() }
+) {
+  let asercionesValidas = 0;
+  let asercionesTotales = 0;
+  let tautologias = 0;
+  let incompletas = 0;
+  const hallazgos = [];
+
+  function registrarTautologia(linea, columna, detalleExtra) {
+    tautologias += 1;
+    hallazgos.push(
+      crearHallazgo('tautologia-trivial', {
+        archivo,
+        linea,
+        columna,
+        tituloPrueba,
+        alcance,
+        detalleExtra,
+      })
+    );
+  }
+
+  let i = inicio;
+  while (i <= fin) {
+    const tk = tokens[i];
+    const prev = i > inicio ? tokens[i - 1] : null;
+    const precedidoDePunto = prev?.tipo === 'puntuacion' && (prev.valor === '.' || prev.valor === '?.');
+
+    // 1. Llamadas expect(...) / expectTypeOf(...)
+    if (
+      tk.tipo === 'ident' &&
+      (tk.valor === 'expect' || tk.valor === 'expectTypeOf') &&
+      !precedidoDePunto &&
+      tokens[i + 1]?.tipo === 'puntuacion' &&
+      tokens[i + 1]?.valor === '('
+    ) {
+      const idxCierraTarget = encontrarCierrePar(tokens, i + 1, '(', ')');
+      if (idxCierraTarget !== -1 && idxCierraTarget <= fin) {
+        const rangoTarget = { inicio: i + 2, fin: idxCierraTarget - 1 };
+        let cursor = idxCierraTarget + 1;
+        let tieneNot = false;
+        let matcherNombre = null;
+        let idxAbreMatcher = -1;
+        let idxCierraMatcher = -1;
+
+        while (
+          cursor + 1 <= fin &&
+          tokens[cursor].tipo === 'puntuacion' &&
+          (tokens[cursor].valor === '.' || tokens[cursor].valor === '?.') &&
+          tokens[cursor + 1].tipo === 'ident'
+        ) {
+          const miembro = tokens[cursor + 1].valor;
+          if (miembro === 'not') {
+            tieneNot = !tieneNot;
+            cursor += 2;
+            continue;
+          }
+          if (miembro === 'resolves' || miembro === 'rejects') {
+            cursor += 2;
+            continue;
+          }
+          matcherNombre = miembro;
+          cursor += 2;
+          if (tokens[cursor]?.tipo === 'puntuacion' && tokens[cursor]?.valor === '(') {
+            const cierreM = encontrarCierrePar(tokens, cursor, '(', ')');
+            if (cierreM !== -1 && cierreM <= fin) {
+              idxAbreMatcher = cursor;
+              idxCierraMatcher = cierreM;
+              cursor = cierreM + 1;
+            }
+          }
+          break;
+        }
+
+        if (!matcherNombre) {
+          incompletas += 1;
+          hallazgos.push(
+            crearHallazgo('asercion-incompleta', {
+              archivo,
+              linea: tk.linea,
+              columna: tk.columna,
+              tituloPrueba,
+              alcance,
+              detalleExtra: '(expect sin matcher encadenado).',
+            })
+          );
+          i = idxCierraTarget + 1;
+          continue;
+        }
+
+        asercionesTotales += 1;
+        let esTautologia = false;
+
+        if (MATCHERS_IGUALDAD.has(matcherNombre) && idxAbreMatcher !== -1) {
+          const argsM = dividirArgumentos(tokens, idxAbreMatcher, idxCierraMatcher);
+          if (argsM.length >= 1) {
+            if (!tieneNot && tokensEstructuralmenteIguales(tokens, rangoTarget, argsM[0])) {
+              esTautologia = true;
+              registrarTautologia(
+                tk.linea,
+                tk.columna,
+                `(expresiones idénticas en expect(...).${matcherNombre}(...)).`
+              );
+            } else if (tieneNot) {
+              const litA = obtenerLiteralPrimitivo(tokens, rangoTarget);
+              const litB = obtenerLiteralPrimitivo(tokens, argsM[0]);
+              if (
+                litA.esLiteral &&
+                litB.esLiteral &&
+                typeof litA.valor === 'boolean' &&
+                typeof litB.valor === 'boolean' &&
+                litA.valor !== litB.valor
+              ) {
+                esTautologia = true;
+                registrarTautologia(
+                  tk.linea,
+                  tk.columna,
+                  `(expect(${litA.valor}).not.${matcherNombre}(${litB.valor}) siempre se cumple).`
+                );
+              }
+            }
+          }
+        } else if (MATCHERS_CONSTANTES_BOOLEANAS.has(matcherNombre) && !tieneNot) {
+          const lit = obtenerLiteralPrimitivo(tokens, rangoTarget);
+          if (lit.esLiteral) {
+            const tautologiaBooleana =
+              (matcherNombre === 'toBeTruthy' && lit.truthy) ||
+              (matcherNombre === 'toBeFalsy' && !lit.truthy) ||
+              (matcherNombre === 'toBeNull' && lit.valor === null) ||
+              (matcherNombre === 'toBeUndefined' && lit.valor === undefined) ||
+              matcherNombre === 'toBeDefined';
+            if (tautologiaBooleana) {
+              esTautologia = true;
+              registrarTautologia(
+                tk.linea,
+                tk.columna,
+                `(literal constante evaluado con .${matcherNombre}()).`
+              );
+            }
+          }
+        }
+
+        if (!esTautologia) {
+          asercionesValidas += 1;
+        }
+        i = cursor;
+        continue;
+      }
+    }
+
+    // 2. Llamadas assert(...) o assert.<metodo>(...) o t.assert.<metodo>(...)
+    const esAssertValido =
+      tk.tipo === 'ident' &&
+      tk.valor === 'assert' &&
+      (!precedidoDePunto ||
+        (i - 2 >= inicio &&
+          tokens[i - 2].tipo === 'ident' &&
+          (tokens[i - 2].valor === 't' || tokens[i - 2].valor === 'mock')));
+
+    if (esAssertValido) {
+      if (tokens[i + 1]?.tipo === 'puntuacion' && tokens[i + 1]?.valor === '(') {
+        const cierre = encontrarCierrePar(tokens, i + 1, '(', ')');
+        if (cierre !== -1 && cierre <= fin) {
+          asercionesTotales += 1;
+          const args = dividirArgumentos(tokens, i + 1, cierre);
+          const lit = args[0] ? obtenerLiteralPrimitivo(tokens, args[0]) : { esLiteral: false };
+          if (lit.esLiteral && lit.truthy) {
+            registrarTautologia(tk.linea, tk.columna, `(assert(${JSON.stringify(lit.valor)}) siempre es verdadero).`);
+          } else {
+            asercionesValidas += 1;
+          }
+          i = cierre + 1;
+          continue;
+        }
+      } else if (
+        tokens[i + 1]?.tipo === 'puntuacion' &&
+        tokens[i + 1]?.valor === '.' &&
+        tokens[i + 2]?.tipo === 'ident' &&
+        tokens[i + 3]?.tipo === 'puntuacion' &&
+        tokens[i + 3]?.valor === '('
+      ) {
+        const metodo = tokens[i + 2].valor;
+        const cierre = encontrarCierrePar(tokens, i + 3, '(', ')');
+        if (cierre !== -1 && cierre <= fin) {
+          asercionesTotales += 1;
+          const args = dividirArgumentos(tokens, i + 3, cierre);
+          let esTautologia = false;
+
+          if (metodo === 'ok' && args[0]) {
+            const lit = obtenerLiteralPrimitivo(tokens, args[0]);
+            if (lit.esLiteral && lit.truthy) {
+              esTautologia = true;
+              registrarTautologia(
+                tk.linea,
+                tk.columna,
+                `(assert.ok(${JSON.stringify(lit.valor)}) siempre aprueba sin probar lógica real).`
+              );
+            }
+          } else if (METODOS_ASSERT_IGUALDAD.has(metodo) && args.length >= 2) {
+            if (tokensEstructuralmenteIguales(tokens, args[0], args[1])) {
+              esTautologia = true;
+              registrarTautologia(
+                tk.linea,
+                tk.columna,
+                `(argumentos idénticos en assert.${metodo}(...)).`
+              );
+            }
+          } else if (METODOS_ASSERT_DESIGUALDAD.has(metodo) && args.length >= 2) {
+            const litA = obtenerLiteralPrimitivo(tokens, args[0]);
+            const litB = obtenerLiteralPrimitivo(tokens, args[1]);
+            if (litA.esLiteral && litB.esLiteral && !Object.is(litA.valor, litB.valor)) {
+              esTautologia = true;
+              registrarTautologia(
+                tk.linea,
+                tk.columna,
+                `(literales constantes distintos en assert.${metodo}(...)).`
+              );
+            }
+          }
+
+          if (!esTautologia) {
+            asercionesValidas += 1;
+          }
+          i = cierre + 1;
+          continue;
+        }
+      }
+    }
+
+    // 3. Chai .should.
+    if (
+      tk.tipo === 'ident' &&
+      tk.valor === 'should' &&
+      precedidoDePunto &&
+      tokens[i + 1]?.tipo === 'puntuacion' &&
+      tokens[i + 1]?.valor === '.'
+    ) {
+      asercionesTotales += 1;
+      asercionesValidas += 1;
+    }
+
+    // 4. Helpers locales del mismo archivo que ejecutan aserciones internamente
+    if (
+      tk.tipo === 'ident' &&
+      !precedidoDePunto &&
+      helpersAsercion.has(tk.valor) &&
+      tokens[i + 1]?.tipo === 'puntuacion' &&
+      tokens[i + 1]?.valor === '('
+    ) {
+      asercionesTotales += 1;
+      asercionesValidas += 1;
+    }
+
+    i += 1;
+  }
+
+  return {
+    asercionesTotales,
+    asercionesValidas,
+    tautologias,
+    incompletas,
+    hallazgos,
+  };
+}
+
+function detectarHelpersAsercionLocales(tokens) {
+  const helpers = new Set();
+
+  for (let i = 0; i < tokens.length - 4; i += 1) {
+    if (tokens[i].tipo === 'ident' && tokens[i].valor === 'function' && tokens[i + 1].tipo === 'ident') {
+      const nombre = tokens[i + 1].valor;
+      const idxAbreParen = tokens[i + 2]?.valor === '(' ? i + 2 : -1;
+      if (idxAbreParen === -1) continue;
+      const idxCierraParen = encontrarCierrePar(tokens, idxAbreParen, '(', ')');
+      if (idxCierraParen === -1) continue;
+
+      let cursor = idxCierraParen + 1;
+      while (cursor < tokens.length && tokens[cursor].valor !== '{') {
+        cursor += 1;
+      }
+      if (cursor >= tokens.length) continue;
+      const cierreLlave = encontrarCierrePar(tokens, cursor, '{', '}');
+      if (cierreLlave === -1) continue;
+
+      const analisis = analizarAsercionesEnRango(tokens, cursor + 1, cierreLlave - 1, {
+        archivo: '<helper>',
+        tituloPrueba: nombre,
+        alcance: '',
+      });
+      if (analisis.asercionesValidas > 0) {
+        helpers.add(nombre);
+      }
+    }
+  }
+
+  return helpers;
+}
+
+function detectarMocksDeterministas(tokens) {
+  let tieneMockRandom = false;
+  let tieneMockReloj = false;
+
+  for (let i = 0; i < tokens.length; i += 1) {
+    const tk = tokens[i];
+    if (tk.tipo !== 'ident') continue;
+
+    if (tk.valor === 'useFakeTimers' || tk.valor === 'setSystemTime') {
+      tieneMockReloj = true;
+    }
+    if (
+      tk.valor === 'mock' &&
+      tokens[i + 1]?.valor === '.' &&
+      tokens[i + 2]?.valor === 'timers'
+    ) {
+      tieneMockReloj = true;
+    }
+
+    if (
+      (tk.valor === 'spyOn' || tk.valor === 'method' || tk.valor === 'defineProperty') &&
+      tokens[i + 1]?.valor === '('
+    ) {
+      const cierre = encontrarCierrePar(tokens, i + 1, '(', ')');
+      if (cierre !== -1) {
+        const args = dividirArgumentos(tokens, i + 1, cierre);
+        const arg0 = args[0] ? tokens[args[0].inicio]?.valor : '';
+        const arg1 = args[1] ? extraerTextoEstatico(tokens, args[1].inicio, args[1].fin) : '';
+        if (arg0 === 'Math' && arg1 === 'random') tieneMockRandom = true;
+        if (arg0 === 'Date' && arg1 === 'now') tieneMockReloj = true;
+      }
+    }
+
+    if (
+      tk.valor === 'Math' &&
+      tokens[i + 1]?.valor === '.' &&
+      tokens[i + 2]?.valor === 'random' &&
+      tokens[i + 3]?.valor === '='
+    ) {
+      tieneMockRandom = true;
+    }
+
+    if (
+      tk.valor === 'Date' &&
+      tokens[i + 1]?.valor === '.' &&
+      tokens[i + 2]?.valor === 'now' &&
+      tokens[i + 3]?.valor === '='
+    ) {
+      tieneMockReloj = true;
+    }
+  }
+
+  return { tieneMockRandom, tieneMockReloj };
+}
+
+function detectarRiesgosFlakiness(tokens, archivo, pruebas) {
+  const { tieneMockRandom, tieneMockReloj } = detectarMocksDeterministas(tokens);
+  const hallazgos = [];
+
+  function encontrarPruebaPorLinea(linea) {
+    return pruebas.find((p) => linea >= p.lineaInicio && linea <= p.lineaFin) ?? null;
+  }
+
+  for (let i = 0; i < tokens.length - 2; i += 1) {
+    const tk = tokens[i];
+    const prev = i > 0 ? tokens[i - 1] : null;
+    const precedidoDePunto = prev?.tipo === 'puntuacion' && (prev.valor === '.' || prev.valor === '?.');
+
+    if (
+      !tieneMockRandom &&
+      !precedidoDePunto &&
+      tk.tipo === 'ident' &&
+      tk.valor === 'Math' &&
+      tokens[i + 1]?.valor === '.' &&
+      tokens[i + 2]?.valor === 'random' &&
+      tokens[i + 3]?.valor === '('
+    ) {
+      const prueba = encontrarPruebaPorLinea(tk.linea);
+      hallazgos.push(
+        crearHallazgo('riesgo-flakiness-no-determinista', {
+          archivo,
+          linea: tk.linea,
+          columna: tk.columna,
+          tituloPrueba: prueba?.titulo ?? null,
+          alcance: prueba?.alcance ?? '',
+          detalleExtra: '(llamada a Math.random() sin mock determinista).',
+        })
+      );
+    }
+
+    if (
+      !tieneMockReloj &&
+      !precedidoDePunto &&
+      tk.tipo === 'ident' &&
+      tk.valor === 'Date' &&
+      tokens[i + 1]?.valor === '.' &&
+      tokens[i + 2]?.valor === 'now' &&
+      tokens[i + 3]?.valor === '('
+    ) {
+      const prueba = encontrarPruebaPorLinea(tk.linea);
+      hallazgos.push(
+        crearHallazgo('riesgo-flakiness-no-determinista', {
+          archivo,
+          linea: tk.linea,
+          columna: tk.columna,
+          tituloPrueba: prueba?.titulo ?? null,
+          alcance: prueba?.alcance ?? '',
+          detalleExtra: '(llamada a Date.now() sin mock de reloj / fake timers).',
+        })
+      );
+    }
+
+    if (
+      !tieneMockReloj &&
+      tk.tipo === 'ident' &&
+      tk.valor === 'new' &&
+      tokens[i + 1]?.tipo === 'ident' &&
+      tokens[i + 1]?.valor === 'Date' &&
+      tokens[i + 2]?.valor === '(' &&
+      tokens[i + 3]?.valor === ')'
+    ) {
+      const prueba = encontrarPruebaPorLinea(tk.linea);
+      hallazgos.push(
+        crearHallazgo('riesgo-flakiness-no-determinista', {
+          archivo,
+          linea: tk.linea,
+          columna: tk.columna,
+          tituloPrueba: prueba?.titulo ?? null,
+          alcance: prueba?.alcance ?? '',
+          detalleExtra: '(new Date() sin argumentos fijos ni fake timers).',
+        })
+      );
+    }
+  }
+
+  return hallazgos;
+}
+
+function clasificarPuntajeResiliencia(puntaje) {
+  if (puntaje >= 90) return 'EXCELENTE';
+  if (puntaje >= 75) return 'BUENA';
+  if (puntaje >= 50) return 'REGULAR';
+  return 'DEFICIENTE';
+}
+
+function resumirConteos(hallazgos) {
+  const conteoPorSeveridad = { critica: 0, alta: 0, media: 0, baja: 0 };
+  const conteoPorRegla = {};
+
+  for (const h of hallazgos) {
+    conteoPorSeveridad[h.severidad] = (conteoPorSeveridad[h.severidad] ?? 0) + 1;
+    conteoPorRegla[h.regla] = (conteoPorRegla[h.regla] ?? 0) + 1;
+  }
+
+  return { conteoPorSeveridad, conteoPorRegla };
+}
+
+/**
+ * Audita código fuente de un archivo de pruebas JS/TS detectando antipatrones de calidad
+ * y calculando el puntaje de resiliencia (0-100) y resiliencia estimada a mutación.
+ *
+ * @param {string} codigo
+ * @param {object} [opciones]
+ * @param {string} [opciones.rutaArchivo='suite.test.js']
+ * @param {string[]} [opciones.ignorarReglas=[]]
+ */
+export function auditarCodigoTests(codigo, opciones = {}) {
+  const { rutaArchivo = 'suite.test.js', ignorarReglas = [] } = opciones;
+  if (!Array.isArray(ignorarReglas)) {
+    throw new TypeError('ignorarReglas debe ser un arreglo de identificadores de regla');
+  }
+  const reglasIgnoradas = new Set(ignorarReglas);
+
+  const tokens = tokenizarCodigoTest(codigo);
+  const { suites, pruebas } = extraerBloquesPruebas(tokens);
+  const helpersAsercion = detectarHelpersAsercionLocales(tokens);
+
+  const hallazgosBrutos = [];
+  const titulosPorAlcance = new Map();
+
+  for (const suite of suites) {
+    if (suite.esSkipped) {
+      hallazgosBrutos.push(
+        crearHallazgo('prueba-omitida', {
+          archivo: rutaArchivo,
+          linea: suite.lineaInicio,
+          tituloPrueba: suite.titulo,
+          alcance: suite.alcance,
+          detalleExtra: '(suite completa omitida).',
+        })
+      );
+    }
+    if (suite.esOnly) {
+      hallazgosBrutos.push(
+        crearHallazgo('prueba-exclusiva-only', {
+          archivo: rutaArchivo,
+          linea: suite.lineaInicio,
+          tituloPrueba: suite.titulo,
+          alcance: suite.alcance,
+          detalleExtra: '(suite exclusiva .only/fdescribe).',
+        })
+      );
+    }
+  }
+
+  let totalAserciones = 0;
+  let asercionesEfectivas = 0;
+  let pruebasEfectivas = 0;
+
+  for (const prueba of pruebas) {
+    if (prueba.titulo !== null) {
+      const claveTitulo = prueba.titulo.trim();
+      if (!titulosPorAlcance.has(prueba.alcance)) {
+        titulosPorAlcance.set(prueba.alcance, new Map());
+      }
+      const mapaAlcance = titulosPorAlcance.get(prueba.alcance);
+      if (mapaAlcance.has(claveTitulo)) {
+        const lineaOriginal = mapaAlcance.get(claveTitulo);
+        hallazgosBrutos.push(
+          crearHallazgo('titulo-duplicado', {
+            archivo: rutaArchivo,
+            linea: prueba.lineaInicio,
+            tituloPrueba: claveTitulo,
+            alcance: prueba.alcance,
+            detalleExtra: `(título "${claveTitulo}" repetido; definido previamente en la línea ${lineaOriginal}).`,
+          })
+        );
+      } else {
+        mapaAlcance.set(claveTitulo, prueba.lineaInicio);
+      }
+    }
+
+    if (prueba.esOnly) {
+      hallazgosBrutos.push(
+        crearHallazgo('prueba-exclusiva-only', {
+          archivo: rutaArchivo,
+          linea: prueba.lineaInicio,
+          tituloPrueba: prueba.titulo,
+          alcance: prueba.alcance,
+        })
+      );
+    }
+
+    if (prueba.esSkipped) {
+      hallazgosBrutos.push(
+        crearHallazgo('prueba-omitida', {
+          archivo: rutaArchivo,
+          linea: prueba.lineaInicio,
+          tituloPrueba: prueba.titulo,
+          alcance: prueba.alcance,
+        })
+      );
+      continue;
+    }
+
+    const analisisCuerpo =
+      prueba.cuerpoInicio >= 0 && prueba.cuerpoFin >= prueba.cuerpoInicio
+        ? analizarAsercionesEnRango(tokens, prueba.cuerpoInicio, prueba.cuerpoFin, {
+            archivo: rutaArchivo,
+            tituloPrueba: prueba.titulo,
+            alcance: prueba.alcance,
+            helpersAsercion,
+          })
+        : { asercionesTotales: 0, asercionesValidas: 0, tautologias: 0, incompletas: 0, hallazgos: [] };
+
+    totalAserciones += analisisCuerpo.asercionesTotales;
+    asercionesEfectivas += analisisCuerpo.asercionesValidas;
+    hallazgosBrutos.push(...analisisCuerpo.hallazgos);
+
+    if (analisisCuerpo.asercionesValidas === 0 && analisisCuerpo.incompletas === 0 && analisisCuerpo.tautologias === 0) {
+      hallazgosBrutos.push(
+        crearHallazgo('prueba-sin-aserciones', {
+          archivo: rutaArchivo,
+          linea: prueba.lineaInicio,
+          tituloPrueba: prueba.titulo,
+          alcance: prueba.alcance,
+        })
+      );
+    } else if (analisisCuerpo.asercionesValidas > 0) {
+      pruebasEfectivas += 1;
+    }
+  }
+
+  hallazgosBrutos.push(...detectarRiesgosFlakiness(tokens, rutaArchivo, pruebas));
+
+  if (pruebas.length === 0) {
+    hallazgosBrutos.push(
+      crearHallazgo('archivo-sin-pruebas', {
+        archivo: rutaArchivo,
+        linea: 1,
+      })
+    );
+  }
+
+  const hallazgos = hallazgosBrutos
+    .filter((h) => !reglasIgnoradas.has(h.regla))
+    .sort((a, b) => a.linea - b.linea || a.columna - b.columna);
+
+  const pruebasOmitidas = pruebas.filter((p) => p.esSkipped).length;
+  const pruebasExclusivas =
+    pruebas.filter((p) => p.esOnly).length + suites.filter((s) => s.esOnly).length;
+  const pruebasActivas = pruebas.length - pruebasOmitidas;
+
+  let puntajeResiliencia = 0;
+  let resilienciaMutacionEstimadaPorc = 0;
+
+  if (pruebas.length > 0) {
+    const descuento = hallazgos.reduce((acc, h) => acc + (h.penalizacion ?? 10), 0);
+    puntajeResiliencia = Math.max(0, 100 - descuento);
+    if (pruebasActivas > 0 && asercionesEfectivas === 0) {
+      puntajeResiliencia = Math.min(puntajeResiliencia, 40);
+    }
+
+    const baseMutacion = (pruebasEfectivas / pruebas.length) * 100;
+    const castigoTautologias =
+      hallazgos.filter((h) => h.regla === 'tautologia-trivial').length * 15;
+    const castigoFlaky =
+      hallazgos.filter((h) => h.regla === 'riesgo-flakiness-no-determinista').length * 8;
+    const castigoOnly =
+      hallazgos.filter((h) => h.regla === 'prueba-exclusiva-only').length * 15;
+    resilienciaMutacionEstimadaPorc = Number(
+      Math.max(
+        0,
+        Math.min(100, baseMutacion - castigoTautologias - castigoFlaky - castigoOnly)
+      ).toFixed(2)
+    );
+  }
+
+  const { conteoPorSeveridad, conteoPorRegla } = resumirConteos(hallazgos);
+
+  return {
+    archivo: rutaArchivo,
+    totalSuites: suites.length,
+    totalPruebas: pruebas.length,
+    pruebasActivas,
+    pruebasOmitidas,
+    pruebasExclusivas,
+    totalAserciones,
+    asercionesEfectivas,
+    promedioAsercionesPorPrueba:
+      pruebasActivas > 0 ? Number((asercionesEfectivas / pruebasActivas).toFixed(2)) : 0,
+    conteoPorSeveridad,
+    conteoPorRegla,
+    hallazgos,
+    puntajeResiliencia,
+    clasificacion: clasificarPuntajeResiliencia(puntajeResiliencia),
+    resilienciaMutacionEstimadaPorc,
+  };
+}
