@@ -7,6 +7,9 @@
  * omitidas, .only, títulos duplicados y riesgos de flakiness no deterministas).
  */
 
+import { readdirSync, readFileSync, statSync } from 'node:fs';
+import { join, relative, resolve } from 'node:path';
+
 export const REGLAS_CALIDAD_TESTS = Object.freeze({
   'prueba-sin-aserciones': Object.freeze({
     id: 'prueba-sin-aserciones',
@@ -791,12 +794,29 @@ function obtenerLiteralPrimitivo(tokens, rango) {
   return { esLiteral: false };
 }
 
+function rangoContieneLlamada(tokens, rango) {
+  for (let i = rango.inicio; i < rango.fin; i += 1) {
+    const actual = tokens[i];
+    const sig = tokens[i + 1];
+    if (
+      sig?.tipo === 'puntuacion' &&
+      sig.valor === '(' &&
+      (actual.tipo === 'ident' ||
+        (actual.tipo === 'puntuacion' && (actual.valor === ')' || actual.valor === ']')))
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function tokensEstructuralmenteIguales(tokens, rangoA, rangoB) {
   const a = recortarParentesisExternos(tokens, rangoA.inicio, rangoA.fin);
   const b = recortarParentesisExternos(tokens, rangoB.inicio, rangoB.fin);
   const lenA = a.fin - a.inicio + 1;
   const lenB = b.fin - b.inicio + 1;
   if (lenA <= 0 || lenA !== lenB) return false;
+  if (rangoContieneLlamada(tokens, a)) return false;
 
   for (let offset = 0; offset < lenA; offset += 1) {
     const ta = tokens[a.inicio + offset];
@@ -1474,4 +1494,366 @@ export function auditarCodigoTests(codigo, opciones = {}) {
     clasificacion: clasificarPuntajeResiliencia(puntajeResiliencia),
     resilienciaMutacionEstimadaPorc,
   };
+}
+
+const DIRECTORIOS_IGNORADOS = new Set([
+  'node_modules',
+  '.git',
+  'dist',
+  'build',
+  'coverage',
+  '.next',
+]);
+
+const PATRON_ARCHIVO_TEST_DEFECTO = /\.(?:test|spec)\.(?:[cm]?js|[cm]?ts|jsx|tsx)$/i;
+
+function normalizarRutaPosix(ruta) {
+  return String(ruta).replaceAll('\\', '/');
+}
+
+function consolidarReportesArchivos(reportes, origen = {}) {
+  const totalArchivos = reportes.length;
+  const totalSuites = reportes.reduce((acc, r) => acc + r.totalSuites, 0);
+  const totalPruebas = reportes.reduce((acc, r) => acc + r.totalPruebas, 0);
+  const pruebasActivas = reportes.reduce((acc, r) => acc + r.pruebasActivas, 0);
+  const pruebasOmitidas = reportes.reduce((acc, r) => acc + r.pruebasOmitidas, 0);
+  const pruebasExclusivas = reportes.reduce((acc, r) => acc + r.pruebasExclusivas, 0);
+  const totalAserciones = reportes.reduce((acc, r) => acc + r.totalAserciones, 0);
+  const asercionesEfectivas = reportes.reduce((acc, r) => acc + r.asercionesEfectivas, 0);
+
+  const hallazgos = reportes.flatMap((r) => r.hallazgos);
+  const { conteoPorSeveridad, conteoPorRegla } = resumirConteos(hallazgos);
+
+  let puntajeResiliencia = 0;
+  let resilienciaMutacionEstimadaPorc = 0;
+
+  if (totalArchivos > 0) {
+    let sumaPesos = 0;
+    let sumaPuntajePonderado = 0;
+    let sumaMutacionPonderada = 0;
+
+    for (const r of reportes) {
+      const peso = Math.max(1, r.totalPruebas);
+      sumaPesos += peso;
+      sumaPuntajePonderado += r.puntajeResiliencia * peso;
+      sumaMutacionPonderada += r.resilienciaMutacionEstimadaPorc * peso;
+    }
+
+    puntajeResiliencia = Math.round(sumaPuntajePonderado / sumaPesos);
+    resilienciaMutacionEstimadaPorc = Number((sumaMutacionPonderada / sumaPesos).toFixed(2));
+  }
+
+  const archivosOrdenados = [...reportes].sort(
+    (a, b) => a.puntajeResiliencia - b.puntajeResiliencia || a.archivo.localeCompare(b.archivo)
+  );
+
+  return {
+    ...origen,
+    totalArchivos,
+    totalSuites,
+    totalPruebas,
+    pruebasActivas,
+    pruebasOmitidas,
+    pruebasExclusivas,
+    totalAserciones,
+    asercionesEfectivas,
+    promedioAsercionesPorPrueba:
+      pruebasActivas > 0 ? Number((asercionesEfectivas / pruebasActivas).toFixed(2)) : 0,
+    conteoPorSeveridad,
+    conteoPorRegla,
+    hallazgos,
+    puntajeResiliencia,
+    clasificacion: clasificarPuntajeResiliencia(puntajeResiliencia),
+    resilienciaMutacionEstimadaPorc,
+    archivos: archivosOrdenados,
+  };
+}
+
+/**
+ * Lee y audita un archivo individual de pruebas JS/TS desde el sistema de archivos.
+ *
+ * @param {string} rutaArchivo
+ * @param {object} [opciones]
+ */
+export function auditarArchivoTests(rutaArchivo, opciones = {}) {
+  if (typeof rutaArchivo !== 'string' || rutaArchivo.trim() === '') {
+    throw new TypeError('Se requiere una ruta de archivo de pruebas válida');
+  }
+  const rutaAbsoluta = resolve(rutaArchivo);
+  const contenido = readFileSync(rutaAbsoluta, 'utf8');
+  return auditarCodigoTests(contenido, {
+    ...opciones,
+    rutaArchivo: opciones.rutaArchivo ?? normalizarRutaPosix(rutaArchivo),
+  });
+}
+
+/**
+ * Recorre recursivamente un directorio buscando archivos `.test.*` / `.spec.*`
+ * y consolida su puntaje de resiliencia, métricas de aserciones y hallazgos.
+ *
+ * @param {string} rutaDirectorio
+ * @param {object} [opciones]
+ * @param {RegExp} [opciones.patronArchivo]
+ * @param {string[]} [opciones.ignorarReglas]
+ */
+export function auditarDirectorioTests(rutaDirectorio, opciones = {}) {
+  if (typeof rutaDirectorio !== 'string' || rutaDirectorio.trim() === '') {
+    throw new TypeError('Se requiere una ruta de directorio válida');
+  }
+
+  const { patronArchivo = PATRON_ARCHIVO_TEST_DEFECTO, ignorarReglas = [] } = opciones;
+  if (!(patronArchivo instanceof RegExp)) {
+    throw new TypeError('patronArchivo debe ser una instancia de RegExp');
+  }
+
+  const raizAbsoluta = resolve(rutaDirectorio);
+  const info = statSync(raizAbsoluta);
+  if (!info.isDirectory()) {
+    throw new RangeError(`La ruta especificada no es un directorio: "${rutaDirectorio}"`);
+  }
+
+  const archivosEncontrados = [];
+
+  function explorar(dirActual) {
+    const entradas = readdirSync(dirActual, { withFileTypes: true }).sort((a, b) =>
+      a.name.localeCompare(b.name)
+    );
+    for (const entrada of entradas) {
+      if (entrada.isDirectory()) {
+        if (DIRECTORIOS_IGNORADOS.has(entrada.name)) continue;
+        explorar(join(dirActual, entrada.name));
+      } else if (entrada.isFile() && patronArchivo.test(entrada.name)) {
+        archivosEncontrados.push(join(dirActual, entrada.name));
+      }
+    }
+  }
+
+  explorar(raizAbsoluta);
+
+  const reportes = archivosEncontrados.map((rutaAbs) => {
+    const rel = normalizarRutaPosix(relative(raizAbsoluta, rutaAbs));
+    return auditarArchivoTests(rutaAbs, {
+      rutaArchivo: rel,
+      ignorarReglas,
+    });
+  });
+
+  return consolidarReportesArchivos(reportes, {
+    directorio: normalizarRutaPosix(rutaDirectorio),
+  });
+}
+
+function normalizarEntradaCompuerta(entrada, opciones) {
+  if (typeof entrada === 'string') {
+    const rep = auditarCodigoTests(entrada, {
+      rutaArchivo: opciones.rutaArchivo,
+      ignorarReglas: opciones.ignorarReglas,
+    });
+    return consolidarReportesArchivos([rep]);
+  }
+
+  if (Array.isArray(entrada)) {
+    return consolidarReportesArchivos(entrada);
+  }
+
+  if (entrada && typeof entrada === 'object') {
+    if (Array.isArray(entrada.archivos)) {
+      return entrada;
+    }
+    if (typeof entrada.puntajeResiliencia === 'number' && Array.isArray(entrada.hallazgos)) {
+      return consolidarReportesArchivos([entrada]);
+    }
+  }
+
+  throw new TypeError(
+    'La entrada para evaluarCompuertaCalidadTests debe ser código fuente, reporte de archivo o reporte de directorio.'
+  );
+}
+
+/**
+ * Evalúa la compuerta de calidad CI sobre pruebas automatizadas verificando
+ * puntaje mínimo de resiliencia y límites máximos por severidad/antipatrón.
+ *
+ * @param {string | ReturnType<typeof auditarCodigoTests> | ReturnType<typeof auditarDirectorioTests> | Array<ReturnType<typeof auditarCodigoTests>>} entrada
+ * @param {object} [opciones]
+ * @param {number} [opciones.minPuntaje=80]
+ * @param {number} [opciones.maxCriticas=0]
+ * @param {number} [opciones.maxAltas=0]
+ * @param {number} [opciones.maxOmitidas=Infinity]
+ * @param {number} [opciones.maxExclusivasOnly=0]
+ * @param {number} [opciones.maxFlakiness=Infinity]
+ */
+export function evaluarCompuertaCalidadTests(entrada, opciones = {}) {
+  const {
+    minPuntaje = 80,
+    maxCriticas = 0,
+    maxAltas = 0,
+    maxOmitidas = Infinity,
+    maxExclusivasOnly = 0,
+    maxFlakiness = Infinity,
+  } = opciones;
+
+  if (typeof minPuntaje !== 'number' || !Number.isFinite(minPuntaje) || minPuntaje < 0 || minPuntaje > 100) {
+    throw new RangeError(`minPuntaje debe estar entre 0 y 100 (recibido: ${minPuntaje})`);
+  }
+  for (const [nombre, valor] of [
+    ['maxCriticas', maxCriticas],
+    ['maxAltas', maxAltas],
+    ['maxOmitidas', maxOmitidas],
+    ['maxExclusivasOnly', maxExclusivasOnly],
+    ['maxFlakiness', maxFlakiness],
+  ]) {
+    if (typeof valor !== 'number' || Number.isNaN(valor) || valor < 0) {
+      throw new RangeError(`${nombre} debe ser un número no negativo (recibido: ${valor})`);
+    }
+  }
+
+  const consolidado = normalizarEntradaCompuerta(entrada, opciones);
+  const infracciones = [];
+
+  if (consolidado.totalArchivos === 0 || consolidado.totalPruebas === 0) {
+    infracciones.push('No se encontraron casos de prueba ejecutables para evaluar.');
+  } else {
+    if (consolidado.puntajeResiliencia < minPuntaje) {
+      infracciones.push(
+        `Puntaje de resiliencia (${consolidado.puntajeResiliencia}/100) inferior al mínimo requerido (${minPuntaje}/100).`
+      );
+    }
+    if (consolidado.conteoPorSeveridad.critica > maxCriticas) {
+      infracciones.push(
+        `Hallazgos críticos (${consolidado.conteoPorSeveridad.critica}) superan el máximo permitido (${maxCriticas}).`
+      );
+    }
+    if (consolidado.conteoPorSeveridad.alta > maxAltas) {
+      infracciones.push(
+        `Hallazgos de severidad alta (${consolidado.conteoPorSeveridad.alta}) superan el máximo permitido (${maxAltas}).`
+      );
+    }
+    if (consolidado.pruebasOmitidas > maxOmitidas) {
+      infracciones.push(
+        `Pruebas omitidas (.skip/.todo/xit: ${consolidado.pruebasOmitidas}) superan el límite (${maxOmitidas}).`
+      );
+    }
+    if (consolidado.pruebasExclusivas > maxExclusivasOnly) {
+      infracciones.push(
+        `Pruebas exclusivas (.only/fit: ${consolidado.pruebasExclusivas}) superan el límite permitido (${maxExclusivasOnly}).`
+      );
+    }
+    const conteoFlaky = consolidado.conteoPorRegla['riesgo-flakiness-no-determinista'] ?? 0;
+    if (conteoFlaky > maxFlakiness) {
+      infracciones.push(
+        `Riesgos de flakiness no determinista (${conteoFlaky}) superan el máximo permitido (${maxFlakiness}).`
+      );
+    }
+  }
+
+  return {
+    aprobada: infracciones.length === 0,
+    puntajeResiliencia: consolidado.puntajeResiliencia,
+    clasificacion: consolidado.clasificacion,
+    infracciones,
+    umbrales: {
+      minPuntaje,
+      maxCriticas,
+      maxAltas,
+      maxOmitidas,
+      maxExclusivasOnly,
+      maxFlakiness,
+    },
+    resumen: {
+      totalArchivos: consolidado.totalArchivos,
+      totalSuites: consolidado.totalSuites,
+      totalPruebas: consolidado.totalPruebas,
+      pruebasActivas: consolidado.pruebasActivas,
+      pruebasOmitidas: consolidado.pruebasOmitidas,
+      pruebasExclusivas: consolidado.pruebasExclusivas,
+      totalAserciones: consolidado.totalAserciones,
+      asercionesEfectivas: consolidado.asercionesEfectivas,
+      promedioAsercionesPorPrueba: consolidado.promedioAsercionesPorPrueba,
+      totalHallazgos: consolidado.hallazgos.length,
+      conteoPorSeveridad: consolidado.conteoPorSeveridad,
+      conteoPorRegla: consolidado.conteoPorRegla,
+      resilienciaMutacionEstimadaPorc: consolidado.resilienciaMutacionEstimadaPorc,
+    },
+    hallazgos: consolidado.hallazgos,
+    archivos: consolidado.archivos,
+  };
+}
+
+/**
+ * Formatea un resumen ejecutivo en Markdown para comentarios de PR o CI
+ * a partir de una evaluación de compuerta o un reporte directo de auditoría.
+ *
+ * @param {ReturnType<typeof evaluarCompuertaCalidadTests> | ReturnType<typeof auditarCodigoTests> | ReturnType<typeof auditarDirectorioTests>} resultado
+ * @returns {string}
+ */
+export function formatearResumenCalidadTestsMarkdown(resultado) {
+  if (!resultado || typeof resultado !== 'object') {
+    throw new TypeError('Se requiere un objeto de resultado válido para formatear Markdown');
+  }
+
+  const esCompuerta = Object.hasOwn(resultado, 'aprobada') && resultado.resumen;
+  const resumen = esCompuerta
+    ? resultado.resumen
+    : {
+        totalArchivos: resultado.totalArchivos ?? 1,
+        totalSuites: resultado.totalSuites ?? 0,
+        totalPruebas: resultado.totalPruebas ?? 0,
+        pruebasActivas: resultado.pruebasActivas ?? 0,
+        pruebasOmitidas: resultado.pruebasOmitidas ?? 0,
+        pruebasExclusivas: resultado.pruebasExclusivas ?? 0,
+        totalAserciones: resultado.totalAserciones ?? 0,
+        asercionesEfectivas: resultado.asercionesEfectivas ?? 0,
+        promedioAsercionesPorPrueba: resultado.promedioAsercionesPorPrueba ?? 0,
+        totalHallazgos: Array.isArray(resultado.hallazgos) ? resultado.hallazgos.length : 0,
+        conteoPorSeveridad: resultado.conteoPorSeveridad ?? { critica: 0, alta: 0, media: 0, baja: 0 },
+        conteoPorRegla: resultado.conteoPorRegla ?? {},
+        resilienciaMutacionEstimadaPorc: resultado.resilienciaMutacionEstimadaPorc ?? 0,
+      };
+
+  const titulo = esCompuerta
+    ? `## Compuerta de Calidad de Tests QA: ${resultado.aprobada ? 'APROBADA' : 'RECHAZADA'}`
+    : '## Reporte de Calidad de Tests QA';
+
+  const filas = [
+    titulo,
+    '',
+    '| Indicador | Valor |',
+    '|---|---:|',
+    `| **Puntaje de Resiliencia** | **${resultado.puntajeResiliencia}/100** (${resultado.clasificacion}) |`,
+    `| **Resiliencia a Mutación Estimada** | **${resumen.resilienciaMutacionEstimadaPorc}%** |`,
+    `| **Archivos Auditados** | ${resumen.totalArchivos} |`,
+    `| **Pruebas** | ${resumen.totalPruebas} (${resumen.pruebasActivas} activas / ${resumen.pruebasOmitidas} omitidas / ${resumen.pruebasExclusivas} .only) |`,
+    `| **Aserciones Efectivas** | ${resumen.asercionesEfectivas}/${resumen.totalAserciones} (${resumen.promedioAsercionesPorPrueba}/prueba) |`,
+    `| **Hallazgos** | ${resumen.totalHallazgos} (${resumen.conteoPorSeveridad.critica} críticas, ${resumen.conteoPorSeveridad.alta} altas, ${resumen.conteoPorSeveridad.media} medias) |`,
+  ];
+
+  const hallazgos = Array.isArray(resultado.hallazgos) ? resultado.hallazgos : [];
+  if (hallazgos.length > 0) {
+    filas.push(
+      '',
+      '### Hallazgos Detectados',
+      '',
+      '| Ubicación | Regla | Severidad | Prueba | Detalle |',
+      '|---|---|---|---|---|'
+    );
+    for (const h of hallazgos.slice(0, 25)) {
+      const ubicacion = `${h.archivo}:${h.linea}`;
+      const prueba = h.tituloPrueba ? `\`${h.tituloPrueba.replaceAll('|', '\\|')}\`` : '—';
+      const detalle = h.detalle.replaceAll('|', '\\|');
+      filas.push(`| \`${ubicacion}\` | \`${h.regla}\` | ${h.severidad.toUpperCase()} | ${prueba} | ${detalle} |`);
+    }
+    if (hallazgos.length > 25) {
+      filas.push('', `_Se muestran los primeros 25 de ${hallazgos.length} hallazgos totales._`);
+    }
+  }
+
+  if (esCompuerta && Array.isArray(resultado.infracciones) && resultado.infracciones.length > 0) {
+    filas.push('', '### Infracciones de Compuerta');
+    for (const inf of resultado.infracciones) {
+      filas.push(`- ${inf}`);
+    }
+  }
+
+  return filas.join('\n');
 }
