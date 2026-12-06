@@ -29,6 +29,8 @@ import {
   auditarDirectorioTests,
   evaluarCompuertaCalidadTests,
   formatearResumenCalidadTestsMarkdown,
+  evaluarCompuertaTrazasHttp,
+  formatearReporteTrazasHttpMarkdown,
 } from './index.js';
 
 function extraerDefinicionModelo(datos) {
@@ -106,6 +108,9 @@ Comandos disponibles:
 
   auditar-tests --archivo <file>|--dir <dir> [--min-puntaje N] [--max-criticas N] [--max-altas N] [--max-omitidas N] [--max-only N] [--max-flaky N] [--markdown]
       Audita calidad y resiliencia de pruebas JS/TS (aserciones vacias, tautologias, omitidas, duplicados y flakiness).
+
+  auditar-har --archivo <traza.har|json> [--max-errores N] [--max-duplicadas N] [--p95-max N] [--ttfb-p95-max N] [--max-bytes N] [--max-peticiones N] [--max-altas N] [--min-puntaje N] [--ventana-dup-ms N] [--markdown]
+      Audita trazas HTTP HAR 1.2 (errores 4xx/5xx, N+1, compresion, cache, TTFB, secretos URL y compuerta CI).
 `;
   process.stdout.write(texto);
 }
@@ -429,6 +434,43 @@ export function ejecutarCli(argv = process.argv.slice(2)) {
 
       if (formatoMarkdown) {
         process.stdout.write(`${formatearResumenCalidadTestsMarkdown(evaluacion)}\n`);
+      } else {
+        process.stdout.write(`${JSON.stringify(evaluacion, null, 2)}\n`);
+      }
+      return evaluacion.aprobada ? 0 : 1;
+    }
+
+    case 'auditar-har': {
+      const rutaArchivo = leerOpcion(argv, '--archivo');
+      if (!rutaArchivo) {
+        process.stderr.write('Error: se requiere especificar --archivo <traza.har|json>.\n');
+        return 1;
+      }
+
+      let opciones;
+      try {
+        opciones = {
+          maxErroresHttp: leerNumeroOpcion(argv, '--max-errores', 0),
+          maxDuplicadas: leerNumeroOpcion(argv, '--max-duplicadas', 0),
+          maxP95Ms: leerNumeroOpcion(argv, '--p95-max', 1500),
+          maxTtfbP95Ms: leerNumeroOpcion(argv, '--ttfb-p95-max', 800),
+          maxBytesTotales: leerNumeroOpcion(argv, '--max-bytes', Infinity),
+          maxPeticiones: leerNumeroOpcion(argv, '--max-peticiones', Infinity),
+          maxHallazgosAltos: leerNumeroOpcion(argv, '--max-altas', 0),
+          minPuntaje: leerNumeroOpcion(argv, '--min-puntaje', 80),
+          ventanaDuplicadosMs: leerNumeroOpcion(argv, '--ventana-dup-ms', 2000),
+        };
+      } catch (err) {
+        process.stderr.write(`Error: ${err.message}\n`);
+        return 1;
+      }
+
+      const formatoMarkdown = argv.includes('--markdown');
+      const contenido = readFileSync(resolve(rutaArchivo), 'utf8');
+      const evaluacion = evaluarCompuertaTrazasHttp(contenido, opciones);
+
+      if (formatoMarkdown) {
+        process.stdout.write(`${formatearReporteTrazasHttpMarkdown(evaluacion)}\n`);
       } else {
         process.stdout.write(`${JSON.stringify(evaluacion, null, 2)}\n`);
       }
