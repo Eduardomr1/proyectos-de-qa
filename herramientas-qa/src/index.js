@@ -77,3 +77,11 @@ export {
   evaluarCompuertaCalidadTests,
   formatearResumenCalidadTestsMarkdown,
 } from './auditor-calidad-tests.js';
+
+export {
+  REGLAS_TRAZAS_HTTP,
+  parsearTrazaHttp,
+  auditarTrazasHttp,
+  evaluarCompuertaTrazasHttp,
+  formatearReporteTrazasHttpMarkdown,
+} from './auditor-trazas-http.js';
