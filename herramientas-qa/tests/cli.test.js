@@ -31,6 +31,7 @@ describe('cli · Integracion de linea de comandos herramientas-qa', () => {
     assert.match(res.stdout, /validar-contrato/);
     assert.match(res.stdout, /evaluar-rendimiento/);
     assert.match(res.stdout, /auditar-tests/);
+    assert.match(res.stdout, /auditar-har/);
   });
 
   it('exporta JSON valido para limites-texto, credenciales y vectores-owasp', () => {
@@ -590,6 +591,105 @@ describe('cli · Integracion de linea de comandos herramientas-qa', () => {
       ]);
       assert.equal(puntajeInvalido.status, 1);
       assert.match(puntajeInvalido.stderr, /Valor numérico inválido/);
+    } finally {
+      rmSync(dirTemporal, { recursive: true, force: true });
+    }
+  });
+
+  it('ejecuta auditar-har con trazas HAR limpias, fallidas (N+1/5xx), Markdown y diagnosticos', () => {
+    const dirTemporal = mkdtempSync(join(tmpdir(), 'herramientas-qa-har-'));
+    try {
+      const archivoHarOk = join(dirTemporal, 'sana.har');
+      const archivoHarFalla = join(dirTemporal, 'degradada.har');
+
+      writeFileSync(
+        archivoHarOk,
+        JSON.stringify({
+          log: {
+            version: '1.2',
+            entries: [
+              {
+                startedDateTime: '2026-12-05T18:00:00.000Z',
+                time: 95,
+                request: { method: 'GET', url: 'https://app.ejemplo.com/api/tasks', headers: [] },
+                response: {
+                  status: 200,
+                  headers: [
+                    { name: 'Content-Type', value: 'application/json' },
+                    { name: 'Content-Encoding', value: 'gzip' },
+                  ],
+                  _transferSize: 400,
+                  content: { size: 1200, mimeType: 'application/json' },
+                },
+                timings: { wait: 35 },
+              },
+            ],
+          },
+        }),
+        'utf8'
+      );
+
+      writeFileSync(
+        archivoHarFalla,
+        JSON.stringify({
+          log: {
+            version: '1.2',
+            entries: [
+              {
+                startedDateTime: '2026-12-05T18:00:00.000Z',
+                time: 1850,
+                request: { method: 'GET', url: 'https://app.ejemplo.com/api/orders?token=secret', headers: [] },
+                response: {
+                  status: 500,
+                  headers: [{ name: 'Content-Type', value: 'application/json' }],
+                  _transferSize: 256,
+                  content: { size: 256, mimeType: 'application/json' },
+                },
+                timings: { wait: 950 },
+              },
+              {
+                startedDateTime: '2026-12-05T18:00:00.200Z',
+                time: 1800,
+                request: { method: 'GET', url: 'https://app.ejemplo.com/api/orders?token=secret', headers: [] },
+                response: {
+                  status: 500,
+                  headers: [{ name: 'Content-Type', value: 'application/json' }],
+                  _transferSize: 256,
+                  content: { size: 256, mimeType: 'application/json' },
+                },
+                timings: { wait: 900 },
+              },
+            ],
+          },
+        }),
+        'utf8'
+      );
+
+      const okRes = correrCli(['auditar-har', '--archivo', archivoHarOk, '--p95-max', '500']);
+      assert.equal(okRes.status, 0);
+      const parsedOk = JSON.parse(okRes.stdout);
+      assert.equal(parsedOk.aprobada, true);
+      assert.equal(parsedOk.reporte.puntajeSaludRed, 100);
+
+      const failRes = correrCli([
+        'auditar-har',
+        '--archivo',
+        archivoHarFalla,
+        '--max-errores',
+        '0',
+        '--markdown',
+      ]);
+      assert.equal(failRes.status, 1);
+      assert.match(failRes.stdout, /Auditoría de Trazas HTTP \(HAR\) — \*\*RECHAZADA\*\*/);
+      assert.match(failRes.stdout, /secreto-en-query-url/);
+
+      const sinArchivo = correrCli(['auditar-har']);
+      assert.equal(sinArchivo.status, 1);
+      assert.match(sinArchivo.stderr, /--archivo/);
+
+      const valorInvalido = correrCli(['auditar-har', '--archivo', archivoHarOk, '--p95-max', 'abc']);
+      assert.equal(valorInvalido.status, 1);
+      assert.match(valorInvalido.stderr, /Valor numérico inválido/);
     } finally {
       rmSync(dirTemporal, { recursive: true, force: true });
     }
