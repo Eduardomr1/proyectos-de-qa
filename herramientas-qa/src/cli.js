@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { readdirSync, readFileSync, statSync } from 'node:fs';
+import { basename, extname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   generarValoresLimiteTexto,
@@ -33,6 +33,8 @@ import {
   formatearReporteTrazasHttpMarkdown,
   evaluarCompuertaOpenApi,
   formatearReporteOpenApiMarkdown,
+  evaluarCompuertaI18n,
+  formatearReporteI18nMarkdown,
 } from './index.js';
 
 function extraerDefinicionModelo(datos) {
@@ -116,6 +118,9 @@ Comandos disponibles:
 
   auditar-openapi --archivo <spec.json> [--base <base.json>] [--min-puntaje N] [--max-altas N] [--max-medias N] [--max-rupturistas N] [--markdown]
       Audita especificaciones OpenAPI 3.x, detecta cambios rupturistas contra base y evalua la compuerta CI.
+
+  auditar-i18n --base <base.json> (--destino <destino.json> | --dir <directorio>) [--locale-base <lang>] [--locale-destino <lang>] [--min-cobertura N] [--min-puntaje N] [--max-faltantes N] [--max-huerfanas N] [--max-vacias N] [--max-sin-cambios N] [--max-expansiones N] [--max-ratio-expansion N] [--min-longitud-expansion N] [--markdown]
+      Audita catalogos i18n JSON (claves faltantes/huerfanas/sin traducir, placeholders, plurales ICU, etiquetas HTML/MD, expansion visual y compuerta CI).
 `;
   process.stdout.write(texto);
 }
@@ -510,6 +515,97 @@ export function ejecutarCli(argv = process.argv.slice(2)) {
 
       if (formatoMarkdown) {
         process.stdout.write(`${formatearReporteOpenApiMarkdown(evaluacion)}\n`);
+      } else {
+        process.stdout.write(`${JSON.stringify(evaluacion, null, 2)}\n`);
+      }
+      return evaluacion.aprobada ? 0 : 1;
+    }
+
+    case 'auditar-i18n': {
+      const rutaBase = leerOpcion(argv, '--base');
+      const rutaDestino = leerOpcion(argv, '--destino');
+      const rutaDir = leerOpcion(argv, '--dir');
+
+      if (!rutaBase) {
+        process.stderr.write('Error: se requiere especificar --base <base.json>.\n');
+        return 1;
+      }
+      if (!rutaDestino && !rutaDir) {
+        process.stderr.write('Error: se requiere especificar --destino <destino.json> o --dir <directorio>.\n');
+        return 1;
+      }
+      if (rutaDestino && rutaDir) {
+        process.stderr.write('Error: especifique solo --destino o --dir, no ambos simultaneamente.\n');
+        return 1;
+      }
+
+      let opciones;
+      try {
+        opciones = {
+          minCoberturaPorc: leerNumeroOpcion(argv, '--min-cobertura', 100),
+          minPuntaje: leerNumeroOpcion(argv, '--min-puntaje', 80),
+          maxFaltantes: leerNumeroOpcion(argv, '--max-faltantes', 0),
+          maxHuerfanas: leerNumeroOpcion(argv, '--max-huerfanas', Infinity),
+          maxVacias: leerNumeroOpcion(argv, '--max-vacias', 0),
+          maxSinCambios: leerNumeroOpcion(argv, '--max-sin-cambios', Infinity),
+          maxExpansiones: leerNumeroOpcion(argv, '--max-expansiones', Infinity),
+          maxRatioExpansion: leerNumeroOpcion(argv, '--max-ratio-expansion', 1.6),
+          minLongitudExpansion: leerNumeroOpcion(argv, '--min-longitud-expansion', 8),
+        };
+      } catch (err) {
+        process.stderr.write(`Error: ${err.message}\n`);
+        return 1;
+      }
+
+      const rutaBaseAbs = resolve(rutaBase);
+      const contenidoBase = readFileSync(rutaBaseAbs, 'utf8');
+      const localeBase = leerOpcion(argv, '--locale-base') ?? basename(rutaBaseAbs, extname(rutaBaseAbs));
+      const formatoMarkdown = argv.includes('--markdown');
+
+      let evaluacion;
+      if (rutaDestino) {
+        const rutaDestinoAbs = resolve(rutaDestino);
+        const contenidoDestino = readFileSync(rutaDestinoAbs, 'utf8');
+        const localeDestino =
+          leerOpcion(argv, '--locale-destino') ?? basename(rutaDestinoAbs, extname(rutaDestinoAbs));
+
+        evaluacion = evaluarCompuertaI18n(
+          { base: contenidoBase, destino: contenidoDestino },
+          { ...opciones, localeBase, localeDestino }
+        );
+      } else {
+        const dirAbs = resolve(rutaDir);
+        const info = statSync(dirAbs);
+        if (!info.isDirectory()) {
+          process.stderr.write(`Error: la ruta especificada en --dir no es un directorio: "${rutaDir}".\n`);
+          return 1;
+        }
+        const archivosDestino = readdirSync(dirAbs, { withFileTypes: true })
+          .filter((ent) => ent.isFile() && ent.name.toLowerCase().endsWith('.json'))
+          .map((ent) => join(dirAbs, ent.name))
+          .filter((rutaAbs) => resolve(rutaAbs) !== rutaBaseAbs)
+          .sort((a, b) => a.localeCompare(b));
+
+        if (archivosDestino.length === 0) {
+          process.stderr.write(
+            `Error: no se encontraron archivos JSON de locales destino en "${rutaDir}".\n`
+          );
+          return 1;
+        }
+
+        const locales = archivosDestino.map((rutaAbs) => ({
+          locale: basename(rutaAbs, extname(rutaAbs)),
+          catalogo: readFileSync(rutaAbs, 'utf8'),
+        }));
+
+        evaluacion = evaluarCompuertaI18n(
+          { base: contenidoBase, locales },
+          { ...opciones, localeBase }
+        );
+      }
+
+      if (formatoMarkdown) {
+        process.stdout.write(`${formatearReporteI18nMarkdown(evaluacion)}\n`);
       } else {
         process.stdout.write(`${JSON.stringify(evaluacion, null, 2)}\n`);
       }
