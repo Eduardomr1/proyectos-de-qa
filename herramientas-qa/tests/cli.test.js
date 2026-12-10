@@ -694,4 +694,76 @@ describe('cli · Integracion de linea de comandos herramientas-qa', () => {
       rmSync(dirTemporal, { recursive: true, force: true });
     }
   });
+
+  it('ejecuta auditar-openapi en JSON y Markdown y bloquea cambios rupturistas contra --base', () => {
+    const dirTemporal = mkdtempSync(join(tmpdir(), 'herramientas-qa-openapi-'));
+    try {
+      const archivoBase = join(dirTemporal, 'openapi-base.json');
+      const archivoBreaking = join(dirTemporal, 'openapi-breaking.json');
+
+      const specBase = {
+        openapi: '3.0.3',
+        info: { title: 'Pedidos API', version: '1.0.0' },
+        security: [{ bearerAuth: [] }],
+        paths: {
+          '/orders': {
+            get: {
+              operationId: 'listarOrdenes',
+              summary: 'Lista ordenes',
+              responses: { 200: { description: 'OK' }, 401: { description: 'No autorizado' } },
+            },
+            post: {
+              operationId: 'crearOrden',
+              summary: 'Crea orden',
+              requestBody: {
+                required: true,
+                content: {
+                  'application/json': {
+                    schema: {
+                      type: 'object',
+                      required: ['sku'],
+                      properties: { sku: { type: 'string', maxLength: 40 } },
+                    },
+                    example: { sku: 'SKU-100' },
+                  },
+                },
+              },
+              responses: { 201: { description: 'Creada' }, 400: { description: 'Invalida' } },
+            },
+          },
+        },
+      };
+
+      const specBreaking = structuredClone(specBase);
+      specBreaking.info.version = '1.1.0';
+      delete specBreaking.paths['/orders'].post;
+
+      writeFileSync(archivoBase, JSON.stringify(specBase), 'utf8');
+      writeFileSync(archivoBreaking, JSON.stringify(specBreaking), 'utf8');
+
+      const okRes = correrCli(['auditar-openapi', '--archivo', archivoBase, '--min-puntaje', '90']);
+      assert.equal(okRes.status, 0);
+      const parsedOk = JSON.parse(okRes.stdout);
+      assert.equal(parsedOk.aprobada, true);
+      assert.equal(parsedOk.auditoria.puntajeCalidad, 100);
+
+      const failRes = correrCli([
+        'auditar-openapi',
+        '--archivo',
+        archivoBreaking,
+        '--base',
+        archivoBase,
+        '--markdown',
+      ]);
+      assert.equal(failRes.status, 1);
+      assert.match(failRes.stdout, /Auditoría OpenAPI \(Pedidos API v1\.1\.0\) — RECHAZADA/);
+      assert.match(failRes.stdout, /endpoint-eliminado/);
+
+      const sinArchivo = correrCli(['auditar-openapi']);
+      assert.equal(sinArchivo.status, 1);
+      assert.match(sinArchivo.stderr, /--archivo/);
+    } finally {
+      rmSync(dirTemporal, { recursive: true, force: true });
+    }
+  });
 });
