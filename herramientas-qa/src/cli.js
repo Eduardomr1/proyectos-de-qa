@@ -31,6 +31,8 @@ import {
   formatearResumenCalidadTestsMarkdown,
   evaluarCompuertaTrazasHttp,
   formatearReporteTrazasHttpMarkdown,
+  evaluarCompuertaOpenApi,
+  formatearReporteOpenApiMarkdown,
 } from './index.js';
 
 function extraerDefinicionModelo(datos) {
@@ -111,6 +113,9 @@ Comandos disponibles:
 
   auditar-har --archivo <traza.har|json> [--max-errores N] [--max-duplicadas N] [--p95-max N] [--ttfb-p95-max N] [--max-bytes N] [--max-peticiones N] [--max-altas N] [--min-puntaje N] [--ventana-dup-ms N] [--markdown]
       Audita trazas HTTP HAR 1.2 (errores 4xx/5xx, N+1, compresion, cache, TTFB, secretos URL y compuerta CI).
+
+  auditar-openapi --archivo <spec.json> [--base <base.json>] [--min-puntaje N] [--max-altas N] [--max-medias N] [--max-rupturistas N] [--markdown]
+      Audita especificaciones OpenAPI 3.x, detecta cambios rupturistas contra base y evalua la compuerta CI.
 `;
   process.stdout.write(texto);
 }
@@ -471,6 +476,40 @@ export function ejecutarCli(argv = process.argv.slice(2)) {
 
       if (formatoMarkdown) {
         process.stdout.write(`${formatearReporteTrazasHttpMarkdown(evaluacion)}\n`);
+      } else {
+        process.stdout.write(`${JSON.stringify(evaluacion, null, 2)}\n`);
+      }
+      return evaluacion.aprobada ? 0 : 1;
+    }
+
+    case 'auditar-openapi': {
+      const rutaArchivo = leerOpcion(argv, '--archivo');
+      if (!rutaArchivo) {
+        process.stderr.write('Error: se requiere especificar --archivo <spec.json>.\n');
+        return 1;
+      }
+
+      const rutaBase = leerOpcion(argv, '--base');
+      let opciones;
+      try {
+        opciones = {
+          minPuntaje: leerNumeroOpcion(argv, '--min-puntaje', 80),
+          maxAltas: leerNumeroOpcion(argv, '--max-altas', 0),
+          maxMedias: leerNumeroOpcion(argv, '--max-medias', Infinity),
+          maxRupturistas: leerNumeroOpcion(argv, '--max-rupturistas', 0),
+          ...(rutaBase ? { base: readFileSync(resolve(rutaBase), 'utf8') } : {}),
+        };
+      } catch (err) {
+        process.stderr.write(`Error: ${err.message}\n`);
+        return 1;
+      }
+
+      const formatoMarkdown = argv.includes('--markdown');
+      const contenido = readFileSync(resolve(rutaArchivo), 'utf8');
+      const evaluacion = evaluarCompuertaOpenApi(contenido, opciones);
+
+      if (formatoMarkdown) {
+        process.stdout.write(`${formatearReporteOpenApiMarkdown(evaluacion)}\n`);
       } else {
         process.stdout.write(`${JSON.stringify(evaluacion, null, 2)}\n`);
       }
