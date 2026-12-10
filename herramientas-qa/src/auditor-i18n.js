@@ -896,18 +896,6 @@ function compararEtiquetasFormato(clave, baseFmt, destFmt) {
     );
   }
 
-  // Detectar bloques ICU inesperados que no existen en el texto base
-  for (const bloqueDest of destPh.bloquesIcu) {
-    const existeEnBase = basePh.bloquesIcu.some(
-      (b) => b.variable === bloqueDest.variable && b.tipo === bloqueDest.tipo
-    );
-    if (!existeEnBase) {
-      errores.push(
-        `Bloque ICU inesperado "${bloqueDest.tipo}" para variable "${bloqueDest.variable}" en "${clave}".`
-      );
-    }
-  }
-
   return errores;
 }
 

@@ -32,6 +32,8 @@ describe('cli · Integracion de linea de comandos herramientas-qa', () => {
     assert.match(res.stdout, /evaluar-rendimiento/);
     assert.match(res.stdout, /auditar-tests/);
     assert.match(res.stdout, /auditar-har/);
+    assert.match(res.stdout, /auditar-openapi/);
+    assert.match(res.stdout, /auditar-i18n/);
   });
 
   it('exporta JSON valido para limites-texto, credenciales y vectores-owasp', () => {
@@ -762,6 +764,135 @@ describe('cli · Integracion de linea de comandos herramientas-qa', () => {
       const sinArchivo = correrCli(['auditar-openapi']);
       assert.equal(sinArchivo.status, 1);
       assert.match(sinArchivo.stderr, /--archivo/);
+    } finally {
+      rmSync(dirTemporal, { recursive: true, force: true });
+    }
+  });
+
+  it('ejecuta auditar-i18n con --destino, --dir, salida Markdown y diagnosticos de CLI', () => {
+    const dirTemporal = mkdtempSync(join(tmpdir(), 'herramientas-qa-i18n-'));
+    try {
+      const localesDir = join(dirTemporal, 'locales');
+      mkdirSync(localesDir, { recursive: true });
+
+      const archivoBase = join(localesDir, 'en.json');
+      const archivoEsOk = join(localesDir, 'es.json');
+      const archivoDeRoto = join(dirTemporal, 'de-roto.json');
+
+      writeFileSync(
+        archivoBase,
+        JSON.stringify({
+          auth: {
+            title: 'Sign in',
+            welcome: 'Hello {{name}}',
+          },
+          submitOrder: 'Submit order',
+          items: '{count, plural, one {# item} other {# items}}',
+        }),
+        'utf8'
+      );
+
+      writeFileSync(
+        archivoEsOk,
+        JSON.stringify({
+          auth: {
+            title: 'Iniciar sesión',
+            welcome: 'Hola {{name}}',
+          },
+          submitOrder: 'Enviar pedido',
+          items: '{count, plural, one {# elemento} other {# elementos}}',
+        }),
+        'utf8'
+      );
+
+      writeFileSync(
+        archivoDeRoto,
+        JSON.stringify({
+          auth: {
+            welcome: 'Hallo {{nombre}}',
+          },
+          submitOrder: 'Bestellung verbindlich und endgültig jetzt absenden',
+          items: '{count, plural, one {# Artikel}}',
+        }),
+        'utf8'
+      );
+
+      // 1. Auditoria single-locale limpia con --destino aprueba con codigo 0
+      const okDestino = correrCli([
+        'auditar-i18n',
+        '--base',
+        archivoBase,
+        '--destino',
+        archivoEsOk,
+      ]);
+      assert.equal(okDestino.status, 0);
+      const parsedOk = JSON.parse(okDestino.stdout);
+      assert.equal(parsedOk.aprobada, true);
+      assert.equal(parsedOk.reporte.puntajeI18n, 100);
+
+      // 2. Auditoria multi-locale con --dir (locales/*.json excepto en.json) aprueba con codigo 0
+      const okDir = correrCli([
+        'auditar-i18n',
+        '--base',
+        archivoBase,
+        '--dir',
+        localesDir,
+      ]);
+      assert.equal(okDir.status, 0);
+      const parsedDir = JSON.parse(okDir.stdout);
+      assert.equal(parsedDir.aprobada, true);
+      assert.deepEqual(parsedDir.reporte.localesDestino, ['es']);
+
+      // 3. Catalogo roto falla con codigo 1 y emite reporte Markdown legible
+      const failRes = correrCli([
+        'auditar-i18n',
+        '--base',
+        archivoBase,
+        '--destino',
+        archivoDeRoto,
+        '--locale-destino',
+        'de',
+        '--markdown',
+      ]);
+      assert.equal(failRes.status, 1);
+      assert.match(failRes.stdout, /Auditoría i18n \(Catálogos, Placeholders e ICU\) — \*\*RECHAZADA\*\*/);
+      assert.match(failRes.stdout, /clave-faltante/);
+      assert.match(failRes.stdout, /placeholder-incompatible/);
+      assert.match(failRes.stdout, /plural-icu-invalido/);
+      assert.match(failRes.stdout, /expansion-visual-excesiva/);
+
+      // 4. Diagnosticos en stderr ante argumentos faltantes, excluyentes o invalidos
+      const sinBase = correrCli(['auditar-i18n', '--destino', archivoEsOk]);
+      assert.equal(sinBase.status, 1);
+      assert.match(sinBase.stderr, /--base/);
+
+      const sinTarget = correrCli(['auditar-i18n', '--base', archivoBase]);
+      assert.equal(sinTarget.status, 1);
+      assert.match(sinTarget.stderr, /--destino .* o --dir/);
+
+      const ambosTargets = correrCli([
+        'auditar-i18n',
+        '--base',
+        archivoBase,
+        '--destino',
+        archivoEsOk,
+        '--dir',
+        localesDir,
+      ]);
+      assert.equal(ambosTargets.status, 1);
+      assert.match(ambosTargets.stderr, /no ambos/);
+
+      const ratioInvalido = correrCli([
+        'auditar-i18n',
+        '--base',
+        archivoBase,
+        '--destino',
+        archivoEsOk,
+        '--max-ratio-expansion',
+        'abc',
+      ]);
+      assert.equal(ratioInvalido.status, 1);
+      assert.match(ratioInvalido.stderr, /Valor numérico inválido/);
     } finally {
       rmSync(dirTemporal, { recursive: true, force: true });
     }
