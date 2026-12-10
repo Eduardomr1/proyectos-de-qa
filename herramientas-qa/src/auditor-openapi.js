@@ -211,3 +211,252 @@ export function parsearEspecificacionOpenApi(entrada) {
     documento: doc,
   };
 }
+
+const ORDEN_SEVERIDAD = Object.freeze({ alta: 0, media: 1, baja: 2 });
+
+function crearHallazgo(reglaId, ubicacion, detalle) {
+  const regla = REGLAS_OPENAPI[reglaId];
+  return {
+    regla: regla.id,
+    severidad: regla.severidad,
+    penalizacion: regla.penalizacion,
+    ubicacion,
+    detalle,
+    sugerencia: regla.sugerencia,
+  };
+}
+
+function extraerContenidoJson(contenedor, raiz) {
+  if (!esObjetoPlano(contenedor) || !esObjetoPlano(contenedor.content)) {
+    return null;
+  }
+  const media =
+    contenedor.content['application/json'] ??
+    Object.entries(contenedor.content).find(([tipo]) => tipo.includes('json'))?.[1];
+  if (!esObjetoPlano(media)) return null;
+  return {
+    media,
+    esquema: esObjetoPlano(media.schema) ? resolverEsquemaOpenApi(media.schema, raiz) : null,
+  };
+}
+
+function inspeccionarRestriccionesEsquema(esquema, raiz, rutaEsquema, esEntrada, visitados = new Set()) {
+  if (!esObjetoPlano(esquema) || esquema._cicloDetectado) return [];
+  if (visitados.has(esquema)) return [];
+
+  const siguientes = new Set(visitados);
+  siguientes.add(esquema);
+
+  const resuelto = resolverEsquemaOpenApi(esquema, raiz);
+  if (!esObjetoPlano(resuelto) || resuelto._cicloDetectado) return [];
+
+  const problemas = [];
+  const combinados = [
+    ...(Array.isArray(resuelto.allOf) ? resuelto.allOf : []),
+    ...(Array.isArray(resuelto.oneOf) ? resuelto.oneOf : []),
+    ...(Array.isArray(resuelto.anyOf) ? resuelto.anyOf : []),
+  ];
+
+  if (combinados.length > 0) {
+    combinados.forEach((sub, idx) => {
+      problemas.push(
+        ...inspeccionarRestriccionesEsquema(sub, raiz, `${rutaEsquema}[${idx}]`, esEntrada, siguientes),
+      );
+    });
+    return problemas;
+  }
+
+  if (resuelto.type === 'object' || esObjetoPlano(resuelto.properties)) {
+    const props = esObjetoPlano(resuelto.properties) ? Object.entries(resuelto.properties) : [];
+    const tieneProps = props.length > 0;
+    const tieneAdditional =
+      resuelto.additionalProperties === false || esObjetoPlano(resuelto.additionalProperties);
+
+    if (!tieneProps && !tieneAdditional) {
+      problemas.push(`Objeto sin \`properties\` ni \`additionalProperties\` acotado en ${rutaEsquema}.`);
+    }
+
+    for (const [nombreProp, subEsquema] of props) {
+      problemas.push(
+        ...inspeccionarRestriccionesEsquema(
+          subEsquema,
+          raiz,
+          `${rutaEsquema}.${nombreProp}`,
+          esEntrada,
+          siguientes,
+        ),
+      );
+    }
+  } else if (resuelto.type === 'array' && esObjetoPlano(resuelto.items)) {
+    problemas.push(
+      ...inspeccionarRestriccionesEsquema(
+        resuelto.items,
+        raiz,
+        `${rutaEsquema}[]`,
+        esEntrada,
+        siguientes,
+      ),
+    );
+  } else if (esEntrada && resuelto.type === 'string') {
+    const acotado =
+      Number.isFinite(resuelto.maxLength) ||
+      Array.isArray(resuelto.enum) ||
+      typeof resuelto.pattern === 'string' ||
+      typeof resuelto.format === 'string' ||
+      resuelto.const !== undefined;
+    if (!acotado) {
+      problemas.push(
+        `Campo string de entrada sin \`maxLength\`, \`enum\`, \`pattern\` o \`format\` en ${rutaEsquema}.`,
+      );
+    }
+  }
+
+  return problemas;
+}
+
+/**
+ * Audita una especificación OpenAPI 3.x en busca de brechas de seguridad,
+ * contratos incompletos, esquemas sin restricciones y deuda documental.
+ */
+export function auditarEspecificacionOpenApi(entrada, opciones = {}) {
+  const spec =
+    esObjetoPlano(entrada) && Array.isArray(entrada.operaciones) && esObjetoPlano(entrada.documento)
+      ? entrada
+      : parsearEspecificacionOpenApi(entrada);
+
+  const rutasPublicas = new Set(opciones.rutasPublicasPermitidas ?? []);
+  const hallazgos = [];
+  const operationIdsVistos = new Map();
+
+  for (const op of spec.operaciones) {
+    const ubicacion = `${op.metodo} ${op.ruta}`;
+
+    if (!op.operationId) {
+      hallazgos.push(
+        crearHallazgo(
+          'operacion-sin-id',
+          ubicacion,
+          `La operación ${ubicacion} no define \`operationId\`.`,
+        ),
+      );
+    } else if (operationIdsVistos.has(op.operationId)) {
+      hallazgos.push(
+        crearHallazgo(
+          'operation-id-duplicado',
+          ubicacion,
+          `El \`operationId\` "${op.operationId}" ya fue usado en ${operationIdsVistos.get(op.operationId)}.`,
+        ),
+      );
+    } else {
+      operationIdsVistos.set(op.operationId, ubicacion);
+    }
+
+    if (
+      METODOS_MUTANTES_OPENAPI.has(op.metodoLower) &&
+      !op.tieneSeguridadEfectiva &&
+      !rutasPublicas.has(op.ruta) &&
+      !rutasPublicas.has(ubicacion)
+    ) {
+      hallazgos.push(
+        crearHallazgo(
+          'mutacion-sin-seguridad',
+          ubicacion,
+          `La operación mutante ${ubicacion} no declara esquema de seguridad.`,
+        ),
+      );
+    }
+
+    for (const param of op.parametros) {
+      if (!esObjetoPlano(param)) continue;
+      const tieneEsquema = esObjetoPlano(param.schema) || esObjetoPlano(param.content);
+      if (!tieneEsquema) {
+        const nombreParam = typeof param.name === 'string' ? param.name : '(sin nombre)';
+        hallazgos.push(
+          crearHallazgo(
+            'parametro-sin-esquema',
+            ubicacion,
+            `El parámetro "${nombreParam}" en ${ubicacion} carece de \`schema\` o \`content\`.`,
+          ),
+        );
+      }
+    }
+
+    const codigosRespuesta = Object.keys(op.responses);
+    const tieneErrorDocumentado = codigosRespuesta.some(
+      (codigo) => /^[45]\d\d$/.test(codigo) || /^[45]XX$/i.test(codigo) || codigo === 'default',
+    );
+    if (!tieneErrorDocumentado) {
+      hallazgos.push(
+        crearHallazgo(
+          'sin-respuestas-error',
+          ubicacion,
+          `La operación ${ubicacion} no documenta respuestas de error (4xx/5xx/default).`,
+        ),
+      );
+    }
+
+    const cuerpoJson = extraerContenidoJson(op.requestBody, spec.documento);
+    if (cuerpoJson?.esquema) {
+      const problemasEntrada = inspeccionarRestriccionesEsquema(
+        cuerpoJson.esquema,
+        spec.documento,
+        'requestBody',
+        true,
+      );
+      if (problemasEntrada.length > 0) {
+        hallazgos.push(
+          crearHallazgo(
+            'esquema-sin-restricciones',
+            ubicacion,
+            problemasEntrada.join(' '),
+          ),
+        );
+      }
+    }
+
+    const tieneEjemploBody =
+      !cuerpoJson ||
+      cuerpoJson.media.example !== undefined ||
+      esObjetoPlano(cuerpoJson.media.examples) ||
+      cuerpoJson.esquema?.example !== undefined;
+
+    if ((!op.summary && !op.description) || !tieneEjemploBody) {
+      const razones = [];
+      if (!op.summary && !op.description) razones.push('sin summary/description');
+      if (!tieneEjemploBody) razones.push('requestBody sin example/examples');
+      hallazgos.push(
+        crearHallazgo(
+          'endpoint-sin-documentacion',
+          ubicacion,
+          `La operación ${ubicacion} está incompleta (${razones.join(', ')}).`,
+        ),
+      );
+    }
+  }
+
+  hallazgos.sort(
+    (a, b) =>
+      ORDEN_SEVERIDAD[a.severidad] - ORDEN_SEVERIDAD[b.severidad] ||
+      a.ubicacion.localeCompare(b.ubicacion) ||
+      a.regla.localeCompare(b.regla),
+  );
+
+  const conteoPorSeveridad = { alta: 0, media: 0, baja: 0 };
+  let penalizacionTotal = 0;
+  for (const h of hallazgos) {
+    conteoPorSeveridad[h.severidad] += 1;
+    penalizacionTotal += h.penalizacion;
+  }
+
+  return {
+    openapi: spec.openapi,
+    titulo: spec.titulo,
+    versionApi: spec.versionApi,
+    totalEndpoints: spec.operaciones.length,
+    totalHallazgos: hallazgos.length,
+    conteoPorSeveridad,
+    puntajeCalidad: Math.max(0, 100 - penalizacionTotal),
+    hallazgos,
+  };
+}
+
