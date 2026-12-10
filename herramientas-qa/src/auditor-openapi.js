@@ -460,3 +460,215 @@ export function auditarEspecificacionOpenApi(entrada, opciones = {}) {
   };
 }
 
+function compararEsquemasContrato(esquemaBase, raizBase, esquemaActual, raizActual, contexto, modo, rupturistas, visitados = new Set()) {
+  const base = resolverEsquemaOpenApi(esquemaBase, raizBase);
+  const actual = resolverEsquemaOpenApi(esquemaActual, raizActual);
+  if (!esObjetoPlano(base) || !esObjetoPlano(actual)) return;
+  if (base._cicloDetectado || actual._cicloDetectado) return;
+
+  const claveVisita = `${contexto}|${modo}`;
+  if (visitados.has(claveVisita)) return;
+  const siguientes = new Set(visitados);
+  siguientes.add(claveVisita);
+
+  if (typeof base.type === 'string' && typeof actual.type === 'string' && base.type !== actual.type) {
+    rupturistas.push({
+      tipo: 'tipo-cambiado',
+      ubicacion: contexto,
+      detalle: `El tipo cambió de "${base.type}" a "${actual.type}".`,
+    });
+    return;
+  }
+
+  if (Array.isArray(base.enum) && Array.isArray(actual.enum)) {
+    const actualSet = new Set(actual.enum.map((v) => JSON.stringify(v)));
+    const eliminados = base.enum.filter((v) => !actualSet.has(JSON.stringify(v)));
+    if (eliminados.length > 0) {
+      rupturistas.push({
+        tipo: 'enum-restringido',
+        ubicacion: contexto,
+        detalle: `Se eliminaron valores enum existentes: ${eliminados.join(', ')}.`,
+      });
+    }
+  }
+
+  const propsBase = esObjetoPlano(base.properties) ? base.properties : {};
+  const propsActual = esObjetoPlano(actual.properties) ? actual.properties : {};
+
+  if (modo === 'request') {
+    const reqBase = new Set(Array.isArray(base.required) ? base.required : []);
+    const reqActual = Array.isArray(actual.required) ? actual.required : [];
+    for (const campo of reqActual) {
+      if (!reqBase.has(campo)) {
+        rupturistas.push({
+          tipo: 'nuevo-campo-requerido-request',
+          ubicacion: `${contexto}.${campo}`,
+          detalle: `El campo "${campo}" pasó a ser obligatorio en el payload de entrada.`,
+        });
+      }
+    }
+  }
+
+  if (modo === 'response') {
+    for (const prop of Object.keys(propsBase)) {
+      if (!Object.hasOwn(propsActual, prop)) {
+        rupturistas.push({
+          tipo: 'propiedad-respuesta-eliminada',
+          ubicacion: `${contexto}.${prop}`,
+          detalle: `La propiedad de respuesta "${prop}" fue eliminada.`,
+        });
+      }
+    }
+  }
+
+  for (const [prop, subBase] of Object.entries(propsBase)) {
+    if (Object.hasOwn(propsActual, prop)) {
+      compararEsquemasContrato(
+        subBase,
+        raizBase,
+        propsActual[prop],
+        raizActual,
+        `${contexto}.${prop}`,
+        modo,
+        rupturistas,
+        siguientes,
+      );
+    }
+  }
+
+  if (base.type === 'array' && actual.type === 'array' && base.items && actual.items) {
+    compararEsquemasContrato(
+      base.items,
+      raizBase,
+      actual.items,
+      raizActual,
+      `${contexto}[]`,
+      modo,
+      rupturistas,
+      siguientes,
+    );
+  }
+}
+
+/**
+ * Compara una especificación OpenAPI base contra una versión candidata para
+ * detectar cambios rupturistas (breaking changes) y evoluciones compatibles.
+ */
+export function compararEspecificacionesOpenApi(baseEntrada, actualEntrada) {
+  const base =
+    esObjetoPlano(baseEntrada) && Array.isArray(baseEntrada.operaciones)
+      ? baseEntrada
+      : parsearEspecificacionOpenApi(baseEntrada);
+  const actual =
+    esObjetoPlano(actualEntrada) && Array.isArray(actualEntrada.operaciones)
+      ? actualEntrada
+      : parsearEspecificacionOpenApi(actualEntrada);
+
+  const mapaBase = new Map(base.operaciones.map((op) => [`${op.metodo} ${op.ruta}`, op]));
+  const mapaActual = new Map(actual.operaciones.map((op) => [`${op.metodo} ${op.ruta}`, op]));
+
+  const cambiosRupturistas = [];
+  const cambiosNoRupturistas = [];
+
+  for (const [clave, opBase] of mapaBase.entries()) {
+    const opActual = mapaActual.get(clave);
+    if (!opActual) {
+      cambiosRupturistas.push({
+        tipo: 'endpoint-eliminado',
+        ubicacion: clave,
+        detalle: `La operación ${clave} existía en la versión base y fue eliminada.`,
+      });
+      continue;
+    }
+
+    const paramsBase = new Map(
+      opBase.parametros
+        .filter((p) => esObjetoPlano(p) && typeof p.name === 'string')
+        .map((p) => [`${p.in ?? 'query'}:${p.name}`, p]),
+    );
+    for (const paramActual of opActual.parametros) {
+      if (!esObjetoPlano(paramActual) || typeof paramActual.name !== 'string') continue;
+      const claveParam = `${paramActual.in ?? 'query'}:${paramActual.name}`;
+      const paramBase = paramsBase.get(claveParam);
+      if (paramActual.required === true && (!paramBase || paramBase.required !== true)) {
+        cambiosRupturistas.push({
+          tipo: 'nuevo-parametro-requerido',
+          ubicacion: `${clave} (${claveParam})`,
+          detalle: `El parámetro "${paramActual.name}" (${paramActual.in ?? 'query'}) ahora es obligatorio.`,
+        });
+      }
+    }
+
+    if (opActual.requestBody?.required === true && opBase.requestBody?.required !== true) {
+      cambiosRupturistas.push({
+        tipo: 'request-body-ahora-requerido',
+        ubicacion: clave,
+        detalle: `El requestBody en ${clave} pasó a ser obligatorio.`,
+      });
+    }
+
+    const reqJsonBase = extraerContenidoJson(opBase.requestBody, base.documento);
+    const reqJsonActual = extraerContenidoJson(opActual.requestBody, actual.documento);
+    if (reqJsonBase?.esquema && reqJsonActual?.esquema) {
+      compararEsquemasContrato(
+        reqJsonBase.esquema,
+        base.documento,
+        reqJsonActual.esquema,
+        actual.documento,
+        `${clave} -> requestBody`,
+        'request',
+        cambiosRupturistas,
+      );
+    }
+
+    for (const [codigo, respBaseRaw] of Object.entries(opBase.responses)) {
+      if (!/^2\d\d$/.test(codigo)) continue;
+      if (!Object.hasOwn(opActual.responses, codigo)) {
+        cambiosRupturistas.push({
+          tipo: 'respuesta-exitosa-eliminada',
+          ubicacion: `${clave} (${codigo})`,
+          detalle: `La respuesta exitosa ${codigo} de ${clave} fue eliminada.`,
+        });
+        continue;
+      }
+
+      const respBase = resolverEsquemaOpenApi(respBaseRaw, base.documento);
+      const respActual = resolverEsquemaOpenApi(opActual.responses[codigo], actual.documento);
+      const respJsonBase = extraerContenidoJson(respBase, base.documento);
+      const respJsonActual = extraerContenidoJson(respActual, actual.documento);
+      if (respJsonBase?.esquema && respJsonActual?.esquema) {
+        compararEsquemasContrato(
+          respJsonBase.esquema,
+          base.documento,
+          respJsonActual.esquema,
+          actual.documento,
+          `${clave} -> response[${codigo}]`,
+          'response',
+          cambiosRupturistas,
+        );
+      }
+    }
+  }
+
+  for (const clave of mapaActual.keys()) {
+    if (!mapaBase.has(clave)) {
+      cambiosNoRupturistas.push({
+        tipo: 'endpoint-agregado',
+        ubicacion: clave,
+        detalle: `Nueva operación añadida: ${clave}.`,
+      });
+    }
+  }
+
+  return {
+    versionBase: base.versionApi,
+    versionActual: actual.versionApi,
+    compatible: cambiosRupturistas.length === 0,
+    totalCambiosRupturistas: cambiosRupturistas.length,
+    totalCambiosNoRupturistas: cambiosNoRupturistas.length,
+    cambiosRupturistas,
+    cambiosNoRupturistas,
+  };
+}
+
+
