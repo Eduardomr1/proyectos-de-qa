@@ -671,4 +671,124 @@ export function compararEspecificacionesOpenApi(baseEntrada, actualEntrada) {
   };
 }
 
+/**
+ * Evalúa la compuerta de calidad CI para una especificación OpenAPI 3.x,
+ * combinando puntaje de calidad, severidad de hallazgos y detección opcional
+ * de cambios rupturistas contra una especificación base.
+ */
+export function evaluarCompuertaOpenApi(especificacion, opciones = {}) {
+  const {
+    base = undefined,
+    minPuntaje = 80,
+    maxAltas = 0,
+    maxMedias = Infinity,
+    maxRupturistas = 0,
+    rutasPublicasPermitidas = [],
+  } = opciones;
+
+  const auditoria = auditarEspecificacionOpenApi(especificacion, { rutasPublicasPermitidas });
+  const comparacion = base !== undefined ? compararEspecificacionesOpenApi(base, especificacion) : null;
+
+  const razonesRechazo = [];
+  if (auditoria.puntajeCalidad < minPuntaje) {
+    razonesRechazo.push(
+      `Puntaje de calidad OpenAPI (${auditoria.puntajeCalidad}/100) inferior al mínimo (${minPuntaje}).`,
+    );
+  }
+  if (auditoria.conteoPorSeveridad.alta > maxAltas) {
+    razonesRechazo.push(
+      `Hallazgos de severidad alta (${auditoria.conteoPorSeveridad.alta}) superan el máximo (${maxAltas}).`,
+    );
+  }
+  if (auditoria.conteoPorSeveridad.media > maxMedias) {
+    razonesRechazo.push(
+      `Hallazgos de severidad media (${auditoria.conteoPorSeveridad.media}) superan el máximo (${maxMedias}).`,
+    );
+  }
+  if (comparacion && comparacion.totalCambiosRupturistas > maxRupturistas) {
+    razonesRechazo.push(
+      `Cambios rupturistas detectados (${comparacion.totalCambiosRupturistas}) superan el máximo (${maxRupturistas}).`,
+    );
+  }
+
+  return {
+    aprobada: razonesRechazo.length === 0,
+    razonesRechazo,
+    umbrales: { minPuntaje, maxAltas, maxMedias, maxRupturistas },
+    auditoria,
+    ...(comparacion ? { comparacion } : {}),
+  };
+}
+
+/**
+ * Formatea la evaluación de compuerta OpenAPI (o auditoría directa) en Markdown
+ * legible para comentarios de Pull Request.
+ */
+export function formatearReporteOpenApiMarkdown(evaluacion) {
+  const esCompuerta = esObjetoPlano(evaluacion) && esObjetoPlano(evaluacion.auditoria);
+  const auditoria = esCompuerta ? evaluacion.auditoria : evaluacion;
+  const comparacion = esCompuerta ? evaluacion.comparacion : null;
+
+  const estado = esCompuerta
+    ? evaluacion.aprobada
+      ? 'APROBADA'
+      : 'RECHAZADA'
+    : auditoria.conteoPorSeveridad.alta === 0
+      ? 'SALUDABLE'
+      : 'CON HALLAZGOS';
+
+  const lineas = [
+    `## Auditoría OpenAPI (${auditoria.titulo} v${auditoria.versionApi}) — ${estado}`,
+    '',
+    `- **OpenAPI:** \`${auditoria.openapi}\``,
+    `- **Endpoints analizados:** ${auditoria.totalEndpoints}`,
+    `- **Puntaje de calidad:** **${auditoria.puntajeCalidad}/100**`,
+    `- **Hallazgos:** ${auditoria.totalHallazgos} (Alta: ${auditoria.conteoPorSeveridad.alta} · Media: ${auditoria.conteoPorSeveridad.media} · Baja: ${auditoria.conteoPorSeveridad.baja})`,
+  ];
+
+  if (comparacion) {
+    lineas.push(
+      `- **Compatibilidad vs base (v${comparacion.versionBase}):** ${comparacion.compatible ? 'Compatible' : `${comparacion.totalCambiosRupturistas} cambio(s) rupturista(s)`} · Nuevos endpoints: ${comparacion.totalCambiosNoRupturistas}`,
+    );
+  }
+
+  if (esCompuerta && evaluacion.razonesRechazo.length > 0) {
+    lineas.push('', '### Razones de rechazo', '');
+    for (const razon of evaluacion.razonesRechazo) {
+      lineas.push(`- ${razon}`);
+    }
+  }
+
+  if (auditoria.hallazgos.length > 0) {
+    lineas.push(
+      '',
+      '### Hallazgos de especificación',
+      '',
+      '| Severidad | Regla | Ubicación | Detalle |',
+      '| :---: | :--- | :--- | :--- |',
+    );
+    for (const h of auditoria.hallazgos) {
+      lineas.push(
+        `| **${h.severidad.toUpperCase()}** | \`${h.regla}\` | \`${h.ubicacion}\` | ${h.detalle.replace(/\|/g, '\\|')} |`,
+      );
+    }
+  }
+
+  if (comparacion && comparacion.cambiosRupturistas.length > 0) {
+    lineas.push(
+      '',
+      '### Cambios rupturistas (Breaking Changes)',
+      '',
+      '| Tipo | Ubicación | Detalle |',
+      '| :--- | :--- | :--- |',
+    );
+    for (const c of comparacion.cambiosRupturistas) {
+      lineas.push(`| \`${c.tipo}\` | \`${c.ubicacion}\` | ${c.detalle.replace(/\|/g, '\\|')} |`);
+    }
+  }
+
+  return lineas.join('\n');
+}
+
+
 
