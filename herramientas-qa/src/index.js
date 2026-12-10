@@ -85,3 +85,27 @@ export {
   evaluarCompuertaTrazasHttp,
   formatearReporteTrazasHttpMarkdown,
 } from './auditor-trazas-http.js';
+
+export {
+  REGLAS_I18N,
+  aplanarCatalogoI18n,
+  extraerPlaceholdersI18n,
+  extraerEtiquetasFormatoI18n,
+  auditarCatalogoI18n,
+  auditarMultiplesLocalesI18n,
+  evaluarCompuertaI18n,
+  formatearReporteI18nMarkdown,
+} from './auditor-i18n.js';
+
+export {
+  REGLAS_OPENAPI,
+  METODOS_HTTP_OPENAPI,
+  METODOS_MUTANTES_OPENAPI,
+  resolverReferenciaLocal,
+  resolverEsquemaOpenApi,
+  parsearEspecificacionOpenApi,
+  auditarEspecificacionOpenApi,
+  compararEspecificacionesOpenApi,
+  evaluarCompuertaOpenApi,
+  formatearReporteOpenApiMarkdown,
+} from './auditor-openapi.js';
