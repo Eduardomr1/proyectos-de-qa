@@ -35,6 +35,9 @@ import {
   formatearReporteOpenApiMarkdown,
   evaluarCompuertaI18n,
   formatearReporteI18nMarkdown,
+  redactarTextoSensible,
+  evaluarCompuertaPrivacidad,
+  formatearReportePrivacidadMarkdown,
 } from './index.js';
 
 function extraerDefinicionModelo(datos) {
@@ -121,6 +124,9 @@ Comandos disponibles:
 
   auditar-i18n --base <base.json> (--destino <destino.json> | --dir <directorio>) [--locale-base <lang>] [--locale-destino <lang>] [--min-cobertura N] [--min-puntaje N] [--max-faltantes N] [--max-huerfanas N] [--max-vacias N] [--max-sin-cambios N] [--max-expansiones N] [--max-ratio-expansion N] [--min-longitud-expansion N] [--markdown]
       Audita catalogos i18n JSON (claves faltantes/huerfanas/sin traducir, placeholders, plurales ICU, etiquetas HTML/MD, expansion visual y compuerta CI).
+
+  auditar-privacidad (--archivo <ruta> | --dir <directorio>) [--redactar] [--estilo-redaccion etiqueta|mascara|hash] [--min-puntaje N] [--max-criticas N] [--max-altas N] [--max-medias N] [--max-bajas N] [--max-total N] [--ignorar-reglas r1,r2] [--ignorar-dirs d1,d2] [--umbral-entropia N] [--sin-entropia] [--markdown]
+      Audita secretos, entropia Shannon, PII (tarjeta Luhn, CURP, RFC, SSN, IBAN, email, telefono) y fugas en logs; opcionalmente redacta archivos sensibles.
 `;
   process.stdout.write(texto);
 }
@@ -606,6 +612,95 @@ export function ejecutarCli(argv = process.argv.slice(2)) {
 
       if (formatoMarkdown) {
         process.stdout.write(`${formatearReporteI18nMarkdown(evaluacion)}\n`);
+      } else {
+        process.stdout.write(`${JSON.stringify(evaluacion, null, 2)}\n`);
+      }
+      return evaluacion.aprobada ? 0 : 1;
+    }
+
+    case 'auditar-privacidad': {
+      const rutaArchivo = leerOpcion(argv, '--archivo');
+      const rutaDir = leerOpcion(argv, '--dir');
+      if (!rutaArchivo && !rutaDir) {
+        process.stderr.write('Error: se requiere especificar --archivo <ruta> o --dir <directorio>.\n');
+        return 1;
+      }
+      if (rutaArchivo && rutaDir) {
+        process.stderr.write('Error: especifique solo --archivo o --dir, no ambos simultaneamente.\n');
+        return 1;
+      }
+
+      const redactar = argv.includes('--redactar');
+      if (redactar && rutaDir) {
+        process.stderr.write('Error: la bandera --redactar solo puede usarse junto con --archivo.\n');
+        return 1;
+      }
+
+      const estiloRedaccion = leerOpcion(argv, '--estilo-redaccion', 'etiqueta');
+      if (!['etiqueta', 'mascara', 'hash'].includes(estiloRedaccion)) {
+        process.stderr.write(
+          `Error: estilo de redaccion invalido "${estiloRedaccion}". Usa etiqueta, mascara o hash.\n`
+        );
+        return 1;
+      }
+
+      const ignorarReglasRaw = leerOpcion(argv, '--ignorar-reglas');
+      const reglasDesactivadas = ignorarReglasRaw
+        ? ignorarReglasRaw
+            .split(',')
+            .map((r) => r.trim())
+            .filter(Boolean)
+        : [];
+
+      const ignorarDirsRaw = leerOpcion(argv, '--ignorar-dirs');
+      const directoriosIgnorados = ignorarDirsRaw
+        ? ignorarDirsRaw
+            .split(',')
+            .map((d) => d.trim())
+            .filter(Boolean)
+        : [];
+
+      let opciones;
+      try {
+        opciones = {
+          minPuntaje: leerNumeroOpcion(argv, '--min-puntaje', 80),
+          maxCriticas: leerNumeroOpcion(argv, '--max-criticas', 0),
+          maxAltas: leerNumeroOpcion(argv, '--max-altas', 0),
+          maxMedias: leerNumeroOpcion(argv, '--max-medias', Infinity),
+          maxBajas: leerNumeroOpcion(argv, '--max-bajas', Infinity),
+          maxTotal: leerNumeroOpcion(argv, '--max-total', Infinity),
+          umbralEntropia: leerNumeroOpcion(argv, '--umbral-entropia', 3.8),
+          detectarEntropia: !argv.includes('--sin-entropia'),
+          reglasDesactivadas,
+          directoriosIgnorados,
+        };
+      } catch (err) {
+        process.stderr.write(`Error: ${err.message}\n`);
+        return 1;
+      }
+
+      if (redactar) {
+        const contenido = readFileSync(resolve(rutaArchivo), 'utf8');
+        const resultado = redactarTextoSensible(contenido, {
+          estilo: estiloRedaccion,
+          reglasDesactivadas: opciones.reglasDesactivadas,
+          detectarEntropia: opciones.detectarEntropia,
+          umbralEntropia: opciones.umbralEntropia,
+        });
+        process.stdout.write(
+          resultado.textoRedactado.endsWith('\n')
+            ? resultado.textoRedactado
+            : `${resultado.textoRedactado}\n`
+        );
+        return 0;
+      }
+
+      const formatoMarkdown = argv.includes('--markdown');
+      const entrada = rutaArchivo ? { archivo: rutaArchivo } : { directorio: rutaDir };
+      const evaluacion = evaluarCompuertaPrivacidad(entrada, opciones);
+
+      if (formatoMarkdown) {
+        process.stdout.write(`${formatearReportePrivacidadMarkdown(evaluacion)}\n`);
       } else {
         process.stdout.write(`${JSON.stringify(evaluacion, null, 2)}\n`);
       }
