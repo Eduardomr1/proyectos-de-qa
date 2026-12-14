@@ -1,3 +1,7 @@
+import { createHash } from 'node:crypto';
+import { readdirSync, readFileSync, statSync } from 'node:fs';
+import { basename, extname, join, relative, resolve } from 'node:path';
+
 /**
  * Auditor de Privacidad, PII, Secretos y Fugas en Logs + Redactor Seguro (13.º Pilar QA)
  *
@@ -916,5 +920,494 @@ export function auditarTextoPrivacidad(texto, opciones = {}) {
     conteoPorCategoria,
     conteoPorRegla,
     hallazgos,
+  };
+}
+
+const ESTILOS_REDACCION = new Set(['etiqueta', 'mascara', 'hash']);
+
+const DIRECTORIOS_IGNORADOS_PRIVACIDAD = new Set([
+  'node_modules',
+  '.git',
+  '.hg',
+  '.svn',
+  'dist',
+  'build',
+  'coverage',
+  '.next',
+  '.nuxt',
+  '.turbo',
+  '.cache',
+]);
+
+const EXTENSIONES_BINARIAS_IGNORADAS = new Set([
+  '.png', '.jpg', '.jpeg', '.gif', '.webp', '.ico', '.svgz',
+  '.woff', '.woff2', '.ttf', '.eot', '.otf',
+  '.pdf', '.zip', '.gz', '.tar', '.7z',
+  '.exe', '.dll', '.so', '.dylib', '.bin',
+  '.lock', '.db', '.sqlite', '.sqlite3',
+  '.mp4', '.mp3', '.wav',
+]);
+
+const ARCHIVOS_IGNORADOS_DEFECTO = new Set([
+  'package-lock.json',
+  'pnpm-lock.yaml',
+  'yarn.lock',
+  '.env.example',
+  '.env.template',
+  '.env.sample',
+]);
+
+function normalizarRutaPosix(ruta) {
+  return ruta.replace(/\\/g, '/');
+}
+
+function esBufferBinario(buffer) {
+  const limite = Math.min(buffer.length, 4096);
+  for (let i = 0; i < limite; i += 1) {
+    if (buffer[i] === 0) return true;
+  }
+  return false;
+}
+
+function seleccionarSpansNoSolapados(hallazgos) {
+  const ordenados = [...hallazgos].sort((a, b) => {
+    if (a.inicio !== b.inicio) return a.inicio - b.inicio;
+    return b.fin - b.inicio - (a.fin - a.inicio);
+  });
+
+  const seleccionados = [];
+  let ultimoFin = -1;
+  for (const h of ordenados) {
+    if (h.inicio < ultimoFin) continue;
+    seleccionados.push(h);
+    ultimoFin = h.fin;
+  }
+  return seleccionados;
+}
+
+/**
+ * Redacta secretos y PII detectados en un texto devolviendo una versión segura
+ * lista para logs, reportes o diagnósticos sin alterar el código circundante.
+ *
+ * @param {string} texto
+ * @param {object} [opciones]
+ * @param {'etiqueta' | 'mascara' | 'hash'} [opciones.estilo='etiqueta']
+ * @param {string[]} [opciones.categoriasRedactar=['secreto', 'pii']]
+ * @param {string} [opciones.etiquetaFormato='[REDACTADO:{regla}]']
+ */
+export function redactarTextoSensible(texto, opciones = {}) {
+  if (typeof texto !== 'string') {
+    throw new TypeError('Se esperaba una cadena de texto para redactar.');
+  }
+
+  const {
+    estilo = 'etiqueta',
+    categoriasRedactar = ['secreto', 'pii'],
+    etiquetaFormato = '[REDACTADO:{regla}]',
+    ...opcionesAuditoria
+  } = opciones;
+
+  if (!ESTILOS_REDACCION.has(estilo)) {
+    throw new RangeError(
+      `Estilo de redacción inválido "${estilo}". Permitidos: etiqueta, mascara, hash.`
+    );
+  }
+  if (!Array.isArray(categoriasRedactar)) {
+    throw new TypeError('categoriasRedactar debe ser un arreglo de categorías.');
+  }
+
+  const reporte = auditarTextoPrivacidad(texto, opcionesAuditoria);
+  const categoriasPermitidas = new Set(categoriasRedactar);
+  const candidatos = reporte.hallazgos.filter((h) => categoriasPermitidas.has(h.categoria));
+  const spans = seleccionarSpansNoSolapados(candidatos);
+
+  const reemplazos = [];
+  let cursor = 0;
+  let salida = '';
+
+  for (const h of spans) {
+    salida += texto.slice(cursor, h.inicio);
+    const original = texto.slice(h.inicio, h.fin);
+    let sustituto;
+    if (estilo === 'mascara') {
+      sustituto = h.muestraEnmascarada;
+    } else if (estilo === 'hash') {
+      const digest = createHash('sha256').update(original, 'utf8').digest('hex').slice(0, 8);
+      sustituto = `[HASH:${digest}]`;
+    } else {
+      sustituto = etiquetaFormato
+        .replaceAll('{regla}', h.regla)
+        .replaceAll('{categoria}', h.categoria);
+    }
+
+    salida += sustituto;
+    reemplazos.push({
+      regla: h.regla,
+      categoria: h.categoria,
+      linea: h.linea,
+      columna: h.columna,
+      inicio: h.inicio,
+      fin: h.fin,
+      reemplazo: sustituto,
+    });
+    cursor = h.fin;
+  }
+
+  salida += texto.slice(cursor);
+
+  return {
+    textoRedactado: salida,
+    totalRedacciones: reemplazos.length,
+    estilo,
+    puntajePrivacidadOriginal: reporte.puntajePrivacidad,
+    reemplazos,
+    hallazgos: reporte.hallazgos,
+  };
+}
+
+/**
+ * Audita un archivo individual del sistema de archivos buscando fugas de secretos, PII o logs.
+ *
+ * @param {string} rutaArchivo
+ * @param {object} [opciones]
+ */
+export function auditarArchivoPrivacidad(rutaArchivo, opciones = {}) {
+  if (typeof rutaArchivo !== 'string' || rutaArchivo.trim() === '') {
+    throw new TypeError('Se requiere una ruta de archivo válida para auditar privacidad.');
+  }
+
+  const rutaAbs = resolve(rutaArchivo);
+  const info = statSync(rutaAbs);
+  if (!info.isFile()) {
+    throw new RangeError(`La ruta especificada no es un archivo regular: "${rutaArchivo}".`);
+  }
+
+  const nombreArchivo = opciones.archivo ?? normalizarRutaPosix(rutaArchivo);
+  const buffer = readFileSync(rutaAbs);
+  if (esBufferBinario(buffer)) {
+    return {
+      archivo: nombreArchivo,
+      omitidoPorBinario: true,
+      totalLineas: 0,
+      caracteres: 0,
+      puntajePrivacidad: 100,
+      clasificacion: 'EXCELENTE',
+      libreDeFugas: true,
+      resumenHallazgos: { total: 0, criticas: 0, altas: 0, medias: 0, bajas: 0 },
+      conteoPorCategoria: { secreto: 0, pii: 0, 'log-leak': 0 },
+      conteoPorRegla: {},
+      hallazgos: [],
+    };
+  }
+
+  return auditarTextoPrivacidad(buffer.toString('utf8'), {
+    ...opciones,
+    archivo: nombreArchivo,
+  });
+}
+
+/**
+ * Audita recursivamente un directorio omitiendo artefactos binarios, dependencias y
+ * archivos ignorados configurables, consolidando puntaje y hallazgos globales.
+ *
+ * @param {string} rutaDirectorio
+ * @param {object} [opciones]
+ * @param {string[]} [opciones.directoriosIgnorados=[]]
+ * @param {string[]} [opciones.archivosIgnorados=[]]
+ * @param {Array<RegExp | string>} [opciones.patronesIgnorados=[]]
+ * @param {string[] | null} [opciones.extensionesIncluidas=null]
+ * @param {number} [opciones.tamanoMaxBytes=1048576]
+ */
+export function auditarDirectorioPrivacidad(rutaDirectorio, opciones = {}) {
+  if (typeof rutaDirectorio !== 'string' || rutaDirectorio.trim() === '') {
+    throw new TypeError('Se requiere una ruta de directorio válida para auditar privacidad.');
+  }
+
+  const {
+    directoriosIgnorados = [],
+    archivosIgnorados = [],
+    patronesIgnorados = [],
+    extensionesIncluidas = null,
+    tamanoMaxBytes = 1_048_576,
+    ...opcionesAuditoria
+  } = opciones;
+
+  if (!Array.isArray(directoriosIgnorados) || !Array.isArray(archivosIgnorados)) {
+    throw new TypeError('directoriosIgnorados y archivosIgnorados deben ser arreglos de cadenas.');
+  }
+  if (typeof tamanoMaxBytes !== 'number' || !Number.isFinite(tamanoMaxBytes) || tamanoMaxBytes <= 0) {
+    throw new RangeError(`tamanoMaxBytes debe ser un número positivo (recibido: ${tamanoMaxBytes}).`);
+  }
+
+  const regexesIgnorados = compilarPatronesPermitidos(patronesIgnorados);
+  const dirsIgnorados = new Set([...DIRECTORIOS_IGNORADOS_PRIVACIDAD, ...directoriosIgnorados]);
+  const filesIgnorados = new Set([...ARCHIVOS_IGNORADOS_DEFECTO, ...archivosIgnorados]);
+  const extsPermitidas = Array.isArray(extensionesIncluidas)
+    ? new Set(
+        extensionesIncluidas.map((e) => (e.startsWith('.') ? e.toLowerCase() : `.${e.toLowerCase()}`))
+      )
+    : null;
+
+  const raizAbsoluta = resolve(rutaDirectorio);
+  const infoRaiz = statSync(raizAbsoluta);
+  if (!infoRaiz.isDirectory()) {
+    throw new RangeError(`La ruta especificada no es un directorio: "${rutaDirectorio}".`);
+  }
+
+  const reportes = [];
+  let archivosOmitidos = 0;
+
+  function explorar(dirActual) {
+    const entradas = readdirSync(dirActual, { withFileTypes: true }).sort((a, b) =>
+      a.name.localeCompare(b.name)
+    );
+
+    for (const entrada of entradas) {
+      const rutaAbs = join(dirActual, entrada.name);
+      if (entrada.isDirectory()) {
+        if (dirsIgnorados.has(entrada.name)) {
+          archivosOmitidos += 1;
+          continue;
+        }
+        explorar(rutaAbs);
+        continue;
+      }
+
+      if (!entrada.isFile()) continue;
+
+      const relPosix = normalizarRutaPosix(relative(raizAbsoluta, rutaAbs));
+      const nombre = basename(entrada.name);
+      const ext = extname(nombre).toLowerCase();
+
+      if (
+        filesIgnorados.has(nombre) ||
+        filesIgnorados.has(relPosix) ||
+        EXTENSIONES_BINARIAS_IGNORADAS.has(ext) ||
+        (extsPermitidas !== null && !extsPermitidas.has(ext)) ||
+        regexesIgnorados.some((re) => re.test(relPosix))
+      ) {
+        archivosOmitidos += 1;
+        continue;
+      }
+
+      const st = statSync(rutaAbs);
+      if (st.size > tamanoMaxBytes) {
+        archivosOmitidos += 1;
+        continue;
+      }
+
+      const rep = auditarArchivoPrivacidad(rutaAbs, {
+        ...opcionesAuditoria,
+        archivo: relPosix,
+      });
+      if (rep.omitidoPorBinario) {
+        archivosOmitidos += 1;
+        continue;
+      }
+      reportes.push(rep);
+    }
+  }
+
+  explorar(raizAbsoluta);
+
+  const hallazgos = [];
+  const conteoPorRegla = {};
+  const conteoPorCategoria = { secreto: 0, pii: 0, 'log-leak': 0 };
+  let criticas = 0;
+  let altas = 0;
+  let medias = 0;
+  let bajas = 0;
+  let penalizacionTotal = 0;
+  let archivosConHallazgos = 0;
+
+  for (const rep of reportes) {
+    if (rep.resumenHallazgos.total > 0) {
+      archivosConHallazgos += 1;
+    }
+    criticas += rep.resumenHallazgos.criticas;
+    altas += rep.resumenHallazgos.altas;
+    medias += rep.resumenHallazgos.medias;
+    bajas += rep.resumenHallazgos.bajas;
+
+    for (const [cat, val] of Object.entries(rep.conteoPorCategoria)) {
+      conteoPorCategoria[cat] = (conteoPorCategoria[cat] ?? 0) + val;
+    }
+    for (const [regla, val] of Object.entries(rep.conteoPorRegla)) {
+      conteoPorRegla[regla] = (conteoPorRegla[regla] ?? 0) + val;
+    }
+    for (const h of rep.hallazgos) {
+      penalizacionTotal += h.penalizacion;
+      hallazgos.push(h);
+    }
+  }
+
+  const puntajePrivacidad = Math.max(0, Math.min(100, 100 - penalizacionTotal));
+
+  return {
+    directorio: normalizarRutaPosix(rutaDirectorio),
+    totalArchivos: reportes.length,
+    archivosOmitidos,
+    archivosConHallazgos,
+    puntajePrivacidad,
+    clasificacion: clasificarPuntajePrivacidad(puntajePrivacidad),
+    libreDeFugas: criticas === 0 && altas === 0,
+    resumenHallazgos: {
+      total: hallazgos.length,
+      criticas,
+      altas,
+      medias,
+      bajas,
+    },
+    conteoPorCategoria,
+    conteoPorRegla,
+    hallazgos,
+    archivos: reportes.map((r) => ({
+      archivo: r.archivo,
+      puntajePrivacidad: r.puntajePrivacidad,
+      resumenHallazgos: r.resumenHallazgos,
+    })),
+  };
+}
+
+/**
+ * Evalúa la compuerta bloqueante CI de privacidad, PII y secretos sobre texto plano,
+ * ruta de archivo/directorio o reporte ya auditado.
+ *
+ * @param {string | ReturnType<typeof auditarTextoPrivacidad> | ReturnType<typeof auditarDirectorioPrivacidad> | { texto?: string, archivo?: string, directorio?: string }} entrada
+ * @param {object} [opciones]
+ * @param {number} [opciones.minPuntaje=80]
+ * @param {number} [opciones.maxCriticas=0]
+ * @param {number} [opciones.maxAltas=0]
+ * @param {number} [opciones.maxMedias=Infinity]
+ * @param {number} [opciones.maxBajas=Infinity]
+ * @param {number} [opciones.maxTotal=Infinity]
+ * @param {number} [opciones.maxSecretos=Infinity]
+ * @param {number} [opciones.maxPii=Infinity]
+ * @param {number} [opciones.maxLogLeaks=Infinity]
+ */
+export function evaluarCompuertaPrivacidad(entrada, opciones = {}) {
+  const {
+    minPuntaje = 80,
+    maxCriticas = 0,
+    maxAltas = 0,
+    maxMedias = Infinity,
+    maxBajas = Infinity,
+    maxTotal = Infinity,
+    maxSecretos = Infinity,
+    maxPii = Infinity,
+    maxLogLeaks = Infinity,
+    ...opcionesAuditoria
+  } = opciones;
+
+  if (typeof minPuntaje !== 'number' || !Number.isFinite(minPuntaje) || minPuntaje < 0 || minPuntaje > 100) {
+    throw new RangeError(`minPuntaje debe estar entre 0 y 100 (recibido: ${minPuntaje}).`);
+  }
+
+  for (const [nombre, valor] of [
+    ['maxCriticas', maxCriticas],
+    ['maxAltas', maxAltas],
+    ['maxMedias', maxMedias],
+    ['maxBajas', maxBajas],
+    ['maxTotal', maxTotal],
+    ['maxSecretos', maxSecretos],
+    ['maxPii', maxPii],
+    ['maxLogLeaks', maxLogLeaks],
+  ]) {
+    if (typeof valor !== 'number' || Number.isNaN(valor) || valor < 0) {
+      throw new RangeError(`${nombre} debe ser un número >= 0 (recibido: ${valor}).`);
+    }
+  }
+
+  let reporte;
+  if (typeof entrada === 'string') {
+    reporte = auditarTextoPrivacidad(entrada, opcionesAuditoria);
+  } else if (esObjetoPlano(entrada)) {
+    const esReporteYaAuditado =
+      typeof entrada.puntajePrivacidad === 'number' &&
+      esObjetoPlano(entrada.resumenHallazgos) &&
+      Array.isArray(entrada.hallazgos);
+
+    if (esReporteYaAuditado) {
+      reporte = entrada;
+    } else if (typeof entrada.directorio === 'string') {
+      reporte = auditarDirectorioPrivacidad(entrada.directorio, opcionesAuditoria);
+    } else if (typeof entrada.archivo === 'string') {
+      reporte = auditarArchivoPrivacidad(entrada.archivo, opcionesAuditoria);
+    } else if (typeof entrada.texto === 'string') {
+      reporte = auditarTextoPrivacidad(entrada.texto, opcionesAuditoria);
+    } else {
+      throw new TypeError(
+        'Objeto de entrada no reconocido para evaluarCompuertaPrivacidad: se esperaba reporte auditado o { texto | archivo | directorio }.'
+      );
+    }
+  } else {
+    throw new TypeError(
+      'Se requiere texto, reporte auditado o descriptor { texto | archivo | directorio } para evaluarCompuertaPrivacidad.'
+    );
+  }
+
+  const violaciones = [];
+
+  if (reporte.puntajePrivacidad < minPuntaje) {
+    violaciones.push(
+      `Puntaje de privacidad (${reporte.puntajePrivacidad}/100) inferior al mínimo (${minPuntaje}/100).`
+    );
+  }
+  if (reporte.resumenHallazgos.criticas > maxCriticas) {
+    violaciones.push(
+      `Hallazgos críticos de privacidad (${reporte.resumenHallazgos.criticas}) superan máximo permitido (${maxCriticas}).`
+    );
+  }
+  if (reporte.resumenHallazgos.altas > maxAltas) {
+    violaciones.push(
+      `Hallazgos altos de privacidad (${reporte.resumenHallazgos.altas}) superan máximo permitido (${maxAltas}).`
+    );
+  }
+  if (reporte.resumenHallazgos.medias > maxMedias) {
+    violaciones.push(
+      `Hallazgos medios de privacidad (${reporte.resumenHallazgos.medias}) superan máximo permitido (${maxMedias}).`
+    );
+  }
+  if (reporte.resumenHallazgos.bajas > maxBajas) {
+    violaciones.push(
+      `Hallazgos bajos de privacidad (${reporte.resumenHallazgos.bajas}) superan máximo permitido (${maxBajas}).`
+    );
+  }
+  if (reporte.resumenHallazgos.total > maxTotal) {
+    violaciones.push(
+      `Total de hallazgos (${reporte.resumenHallazgos.total}) supera máximo permitido (${maxTotal}).`
+    );
+  }
+  if ((reporte.conteoPorCategoria.secreto ?? 0) > maxSecretos) {
+    violaciones.push(
+      `Secretos detectados (${reporte.conteoPorCategoria.secreto}) superan máximo permitido (${maxSecretos}).`
+    );
+  }
+  if ((reporte.conteoPorCategoria.pii ?? 0) > maxPii) {
+    violaciones.push(
+      `Exposiciones PII (${reporte.conteoPorCategoria.pii}) superan máximo permitido (${maxPii}).`
+    );
+  }
+  if ((reporte.conteoPorCategoria['log-leak'] ?? 0) > maxLogLeaks) {
+    violaciones.push(
+      `Fugas en logs (${reporte.conteoPorCategoria['log-leak']}) superan máximo permitido (${maxLogLeaks}).`
+    );
+  }
+
+  return {
+    aprobada: violaciones.length === 0,
+    violaciones,
+    umbrales: {
+      minPuntaje,
+      maxCriticas,
+      maxAltas,
+      maxMedias,
+      maxBajas,
+      maxTotal,
+      maxSecretos,
+      maxPii,
+      maxLogLeaks,
+    },
+    reporte,
   };
 }
