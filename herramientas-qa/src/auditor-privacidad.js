@@ -646,7 +646,7 @@ export function auditarTextoPrivacidad(texto, opciones = {}) {
 
   // 5. Asignaciones literales de secretos en código / JSON / .env
   const regexAsignacionEntrecomillada =
-    /(?:^|[\s,{;("'`])["']?(?:password|passwd|pwd|contrasena|contraseña|secret|client_secret|api_key|apikey|access_token|refresh_token|auth_token|private_key|jwt_secret|signing_key|db_password|database_password|encryption_key)["']?\s*(?:=|:)\s*(["'`])([^\r\n]{4,160}?)\1/gi;
+    /(?:^|[\s,{;("'`])["']?(?:[A-Za-z0-9_]{0,32}?)(?:password|passwd|pwd|contrasena|contraseña|secret|api_?key|access_?token|refresh_?token|auth_?token|bearer_?token|private_?key|signing_?key|encryption_?key|master_?key)(?:[0-9]*)["']?\s*(?:=|:)\s*(["'`])([^\r\n]{4,160}?)\1/gi;
   for (const m of texto.matchAll(regexAsignacionEntrecomillada)) {
     const valor = m[2];
     if (REGEX_PLACEHOLDER_SECRETO.test(valor.trim())) continue;
