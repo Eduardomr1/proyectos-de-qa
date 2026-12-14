@@ -34,6 +34,7 @@ describe('cli · Integracion de linea de comandos herramientas-qa', () => {
     assert.match(res.stdout, /auditar-har/);
     assert.match(res.stdout, /auditar-openapi/);
     assert.match(res.stdout, /auditar-i18n/);
+    assert.match(res.stdout, /auditar-privacidad/);
   });
 
   it('exporta JSON valido para limites-texto, credenciales y vectores-owasp', () => {
@@ -893,6 +894,127 @@ describe('cli · Integracion de linea de comandos herramientas-qa', () => {
       ]);
       assert.equal(ratioInvalido.status, 1);
       assert.match(ratioInvalido.stderr, /Valor numérico inválido/);
+    } finally {
+      rmSync(dirTemporal, { recursive: true, force: true });
+    }
+  });
+
+  it('ejecuta auditar-privacidad con --archivo, --dir, --redactar, salida Markdown y diagnosticos de CLI', () => {
+    const dirTemporal = mkdtempSync(join(tmpdir(), 'herramientas-qa-priv-cli-'));
+    try {
+      const subDir = join(dirTemporal, 'src');
+      const dirIgnorado = join(dirTemporal, 'ignorado');
+      mkdirSync(subDir, { recursive: true });
+      mkdirSync(dirIgnorado, { recursive: true });
+
+      const archivoLimpio = join(subDir, 'saludable.js');
+      const archivoConFuga = join(subDir, 'riesgo.js');
+      const archivoIgnorado = join(dirIgnorado, 'privado.js');
+      const claveAwsFalsa = ['AKIA', 'CLI000011112222A'].join('');
+
+      writeFileSync(archivoLimpio, 'export const version = "1.0.0";\n', 'utf8');
+      writeFileSync(
+        archivoConFuga,
+        [
+          `export const aws = "${claveAwsFalsa}";`,
+          'export const mail = "auditor.cli@empresa.mx";',
+        ].join('\n'),
+        'utf8'
+      );
+      writeFileSync(archivoIgnorado, `export const otro = "${claveAwsFalsa}";\n`, 'utf8');
+
+      // 1. Archivo limpio aprueba con codigo 0
+      const okArchivo = correrCli(['auditar-privacidad', '--archivo', archivoLimpio]);
+      assert.equal(okArchivo.status, 0);
+      const parsedOk = JSON.parse(okArchivo.stdout);
+      assert.equal(parsedOk.aprobada, true);
+      assert.equal(parsedOk.reporte.puntajePrivacidad, 100);
+
+      // 2. Directorio con fuga falla con codigo 1 y emite Markdown sin filtrar la clave cruda
+      const failDir = correrCli([
+        'auditar-privacidad',
+        '--dir',
+        dirTemporal,
+        '--ignorar-dirs',
+        'ignorado',
+        '--markdown',
+      ]);
+      assert.equal(failDir.status, 1);
+      assert.match(failDir.stdout, /Auditoría de Privacidad, PII y Secretos — \*\*RECHAZADA\*\*/);
+      assert.match(failDir.stdout, /secreto-proveedor-nube/);
+      assert.match(failDir.stdout, /pii-correo-electronico/);
+      assert.ok(!failDir.stdout.includes(claveAwsFalsa));
+
+      // 3. Modo --redactar sanitiza archivo en stdout con codigo 0
+      const redRes = correrCli([
+        'auditar-privacidad',
+        '--archivo',
+        archivoConFuga,
+        '--redactar',
+        '--estilo-redaccion',
+        'etiqueta',
+      ]);
+      assert.equal(redRes.status, 0);
+      assert.ok(!redRes.stdout.includes(claveAwsFalsa));
+      assert.ok(!redRes.stdout.includes('auditor.cli@empresa.mx'));
+      assert.match(redRes.stdout, /\[REDACTADO:secreto-proveedor-nube\]/);
+      assert.match(redRes.stdout, /\[REDACTADO:pii-correo-electronico\]/);
+
+      // 4. --ignorar-reglas y umbrales permisivos permiten aprobar cuando la fuga esta excluida
+      const tolerante = correrCli([
+        'auditar-privacidad',
+        '--archivo',
+        archivoConFuga,
+        '--ignorar-reglas',
+        'secreto-proveedor-nube,pii-correo-electronico',
+      ]);
+      assert.equal(tolerante.status, 0);
+      assert.equal(JSON.parse(tolerante.stdout).aprobada, true);
+
+      // 5. Diagnosticos en stderr ante banderas invalidas o faltantes
+      const sinTarget = correrCli(['auditar-privacidad']);
+      assert.equal(sinTarget.status, 1);
+      assert.match(sinTarget.stderr, /--archivo .* o --dir/);
+
+      const ambosTargets = correrCli([
+        'auditar-privacidad',
+        '--archivo',
+        archivoLimpio,
+        '--dir',
+        dirTemporal,
+      ]);
+      assert.equal(ambosTargets.status, 1);
+      assert.match(ambosTargets.stderr, /no ambos/);
+
+      const redactarDir = correrCli([
+        'auditar-privacidad',
+        '--dir',
+        dirTemporal,
+        '--redactar',
+      ]);
+      assert.equal(redactarDir.status, 1);
+      assert.match(redactarDir.stderr, /--redactar/);
+
+      const estiloInvalido = correrCli([
+        'auditar-privacidad',
+        '--archivo',
+        archivoLimpio,
+        '--redactar',
+        '--estilo-redaccion',
+        'base64',
+      ]);
+      assert.equal(estiloInvalido.status, 1);
+      assert.match(estiloInvalido.stderr, /estilo de redaccion invalido/);
+
+      const puntajeInvalido = correrCli([
+        'auditar-privacidad',
+        '--archivo',
+        archivoLimpio,
+        '--min-puntaje',
+        'abc',
+      ]);
+      assert.equal(puntajeInvalido.status, 1);
+      assert.match(puntajeInvalido.stderr, /Valor numérico inválido/);
     } finally {
       rmSync(dirTemporal, { recursive: true, force: true });
     }
