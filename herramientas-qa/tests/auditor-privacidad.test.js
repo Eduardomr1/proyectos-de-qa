@@ -1,5 +1,8 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import {
   REGLAS_PRIVACIDAD,
   enmascararValor,
@@ -10,6 +13,10 @@ import {
   validarIban,
   auditarTextoPrivacidad,
   redactarTextoSensible,
+  auditarArchivoPrivacidad,
+  auditarDirectorioPrivacidad,
+  evaluarCompuertaPrivacidad,
+  formatearReportePrivacidadMarkdown,
 } from '../src/index.js';
 
 describe('auditor-privacidad · Validadores Criptográficos, Luhn, CURP, RFC, IBAN y Entropía', () => {
@@ -151,5 +158,133 @@ describe('auditor-privacidad · Detección de Secretos, PII, Fugas en Logs y Red
     assert.match(redHash.textoRedactado, /\[HASH:[a-f0-9]{8}\]/);
 
     assert.throws(() => redactarTextoSensible(entradaSensible, { estilo: 'invalido' }), RangeError);
+  });
+});
+
+describe('auditor-privacidad · Escaneo de Archivos/Directorios, Compuerta CI y Markdown', () => {
+  it('audita archivos individuales y directorios recursivos omitiendo node_modules, binarios y archivos ignorados', () => {
+    const dirTemporal = mkdtempSync(join(tmpdir(), 'herramientas-qa-priv-dir-'));
+    try {
+      const srcDir = join(dirTemporal, 'src');
+      const nodeModulesDir = join(dirTemporal, 'node_modules', 'pkg');
+      const ignoredCustomDir = join(dirTemporal, 'fixtures-privados');
+      mkdirSync(srcDir, { recursive: true });
+      mkdirSync(nodeModulesDir, { recursive: true });
+      mkdirSync(ignoredCustomDir, { recursive: true });
+
+      const archivoLimpio = join(srcDir, 'app.js');
+      const archivoConFuga = join(srcDir, 'cliente.js');
+      const archivoBinarioExt = join(dirTemporal, 'logo.png');
+      const archivoBinarioSinExt = join(srcDir, 'blob.dat');
+      const archivoEnvEjemplo = join(dirTemporal, '.env.example');
+      const archivoNodeModules = join(nodeModulesDir, 'index.js');
+      const archivoDirCustom = join(ignoredCustomDir, 'ignorado.js');
+
+      const claveAwsFalsa = ['AKIA', 'TEST9876543210AB'].join('');
+
+      writeFileSync(archivoLimpio, 'export const saludar = (nombre) => `Hola ${nombre}`;\n', 'utf8');
+      writeFileSync(
+        archivoConFuga,
+        [
+          `export const awsKey = "${claveAwsFalsa}";`,
+          'export const contacto = "soporte.cliente@empresa.mx";',
+        ].join('\n'),
+        'utf8'
+      );
+      writeFileSync(archivoBinarioExt, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01]));
+      writeFileSync(archivoBinarioSinExt, Buffer.from([0x01, 0x02, 0x00, 0x04]));
+      writeFileSync(archivoEnvEjemplo, `AWS_ACCESS_KEY_ID=${claveAwsFalsa}\n`, 'utf8');
+      writeFileSync(archivoNodeModules, `const key = "${claveAwsFalsa}";\n`, 'utf8');
+      writeFileSync(archivoDirCustom, `const curp = "MAMC850214MDFRNN09";\n`, 'utf8');
+
+      const repArchivoLimpio = auditarArchivoPrivacidad(archivoLimpio);
+      assert.equal(repArchivoLimpio.puntajePrivacidad, 100);
+      assert.equal(repArchivoLimpio.resumenHallazgos.total, 0);
+
+      const repBinario = auditarArchivoPrivacidad(archivoBinarioSinExt);
+      assert.equal(repBinario.omitidoPorBinario, true);
+      assert.equal(repBinario.puntajePrivacidad, 100);
+
+      assert.throws(() => auditarArchivoPrivacidad(''), TypeError);
+      assert.throws(() => auditarArchivoPrivacidad(srcDir), RangeError);
+
+      const repDir = auditarDirectorioPrivacidad(dirTemporal, {
+        directoriosIgnorados: ['fixtures-privados'],
+      });
+
+      assert.equal(repDir.totalArchivos, 2);
+      assert.equal(repDir.archivosConHallazgos, 1);
+      assert.ok(repDir.archivosOmitidos >= 5);
+      assert.equal(repDir.resumenHallazgos.criticas, 1);
+      assert.equal(repDir.resumenHallazgos.medias, 1);
+      assert.equal(repDir.conteoPorCategoria.secreto, 1);
+      assert.equal(repDir.conteoPorCategoria.pii, 1);
+      assert.equal(repDir.puntajePrivacidad, 60);
+      assert.equal(repDir.clasificacion, 'OBSERVADO');
+      assert.ok(repDir.hallazgos.every((h) => h.archivo === 'src/cliente.js'));
+
+      const repSoloApp = auditarDirectorioPrivacidad(dirTemporal, {
+        directoriosIgnorados: ['fixtures-privados'],
+        patronesIgnorados: [/cliente\.js$/],
+      });
+      assert.equal(repSoloApp.totalArchivos, 1);
+      assert.equal(repSoloApp.puntajePrivacidad, 100);
+    } finally {
+      rmSync(dirTemporal, { recursive: true, force: true });
+    }
+  });
+
+  it('evalúa la compuerta CI de privacidad con umbrales granulares y formatea reportes Markdown seguros', () => {
+    const dirTemporal = mkdtempSync(join(tmpdir(), 'herramientas-qa-priv-gate-'));
+    try {
+      const archivoConFuga = join(dirTemporal, 'leak.js');
+      const tokenSlack = ['xoxb', '123456789012', 'abcdefghijklmnop'].join('-');
+      writeFileSync(
+        archivoConFuga,
+        [
+          `const slack = "${tokenSlack}";`,
+          'console.log("Auth:", { token: slack, password: req.body.password });',
+        ].join('\n'),
+        'utf8'
+      );
+
+      const rechazada = evaluarCompuertaPrivacidad(
+        { directorio: dirTemporal },
+        { minPuntaje: 85, maxCriticas: 0, maxAltas: 0, maxSecretos: 0, maxLogLeaks: 0 }
+      );
+      assert.equal(rechazada.aprobada, false);
+      assert.ok(rechazada.violaciones.length >= 4);
+
+      const mdRechazada = formatearReportePrivacidadMarkdown(rechazada);
+      assert.match(mdRechazada, /Auditoría de Privacidad, PII y Secretos — \*\*RECHAZADA\*\*/);
+      assert.match(mdRechazada, /Violaciones de Compuerta/);
+      assert.match(mdRechazada, /Resumen por Archivo/);
+      assert.match(mdRechazada, /Hallazgos Detectados/);
+      assert.ok(!mdRechazada.includes(tokenSlack));
+
+      const aprobadaTexto = evaluarCompuertaPrivacidad('export const ok = true;\n');
+      assert.equal(aprobadaTexto.aprobada, true);
+      assert.equal(aprobadaTexto.violaciones.length, 0);
+
+      const mdAprobada = formatearReportePrivacidadMarkdown(aprobadaTexto);
+      assert.match(mdAprobada, /APROBADA/);
+
+      const mdDirecto = formatearReportePrivacidadMarkdown(aprobadaTexto.reporte);
+      assert.match(mdDirecto, /SALUDABLE/);
+
+      const tolerante = evaluarCompuertaPrivacidad(
+        { archivo: archivoConFuga },
+        { minPuntaje: 40, maxCriticas: 1, maxAltas: 2 }
+      );
+      assert.equal(tolerante.aprobada, true);
+
+      assert.throws(() => evaluarCompuertaPrivacidad(42), TypeError);
+      assert.throws(() => evaluarCompuertaPrivacidad({}), TypeError);
+      assert.throws(() => evaluarCompuertaPrivacidad('ok', { minPuntaje: 105 }), RangeError);
+      assert.throws(() => evaluarCompuertaPrivacidad('ok', { maxCriticas: -1 }), RangeError);
+      assert.throws(() => formatearReportePrivacidadMarkdown(null), TypeError);
+    } finally {
+      rmSync(dirTemporal, { recursive: true, force: true });
+    }
   });
 });

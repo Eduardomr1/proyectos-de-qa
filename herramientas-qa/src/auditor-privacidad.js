@@ -497,6 +497,22 @@ function contextoPareceHashOIdentificador(texto, inicio, fin) {
   return false;
 }
 
+function esSecuenciaAlfabetaOIdentificador(cadena) {
+  const lower = cadena.toLowerCase();
+  if (lower.includes('0123456789') || lower.includes('abcdefghij') || lower.includes('zyxwvutsrq')) {
+    return true;
+  }
+  // Excluir identificadores camelCase/PascalCase legibles (ej. extraerPlaceholdersI18n)
+  if (/^[A-Za-z0-9]+$/.test(cadena) && /[a-z]{5,}[A-Z][a-z]{4,}/.test(cadena)) {
+    return true;
+  }
+  // Excluir identificadores kebab-case / snake_case de palabras legibles (ej. bisiesto-secular-valido-2000)
+  if (/^[a-z0-9]+(?:[-_][a-z0-9]+){2,}$/i.test(cadena) && /(?:^|[-_])[a-z]{4,}[-_][a-z]{4,}/i.test(cadena)) {
+    return true;
+  }
+  return false;
+}
+
 function clasificarClasesCaracteres(cadena) {
   let clases = 0;
   if (/[a-z]/.test(cadena)) clases += 1;
@@ -791,30 +807,39 @@ export function auditarTextoPrivacidad(texto, opciones = {}) {
   }
 
   // 13. Fugas en sentencias de log o trazas estructuradas
-  const regexLogLeak =
-    /(?:\b(?:console\.(?:log|info|warn|error|debug|trace)|logger\.(?:info|warn|error|debug|trace)|log\.(?:info|warn|error|debug))|"(?:level|severity)"\s*:\s*"(?:info|debug|warn|error)"|\b(?:INFO|DEBUG|WARN|ERROR)\b[^\r\n]{0,40})\b[^\r\n]{0,160}?\b(password|passwd|pwd|secret|client_secret|api_key|apikey|access_token|refresh_token|jwt_secret|auth_token|authorization|set-cookie|cookie|curp|rfc|ssn|credit_?card|numero_?tarjeta|cvv|process\.env)\b/gi;
-  for (const m of texto.matchAll(regexLogLeak)) {
-    const campo = m[1];
-    candidatos.push(
-      crearCandidato(
-        'log-leak-sensible',
-        m.index,
-        m.index + m[0].length,
-        m[0],
-        `Posible fuga de campo sensible "${campo}" en sentencia o traza de log.`,
-        { campo }
-      )
-    );
+  const regexLogLlama =
+    /\b(?:console|logger|log)\.(?:log|info|warn|error|debug|trace)\s*\([^\r\n]{0,180}?\b(password|passwd|pwd|secret|client_secret|api_key|apikey|access_token|refresh_token|jwt_secret|auth_token|authorization|set-cookie|cookie|curp|rfc|ssn|credit_?card|numero_?tarjeta|cvv|process\.env)\b/gi;
+  const regexLogTraza =
+    /(?:"(?:level|severity)"\s*:\s*"(?:info|debug|warn|error)"|(?:^|\s)(?:\[(?:INFO|DEBUG|WARN|ERROR)\]|(?:INFO|DEBUG|WARN|ERROR)\s+[A-Za-z0-9._-]+(?:\s*[:|-])))[^\r\n]{0,180}?\b(password|passwd|pwd|secret|client_secret|api_key|apikey|access_token|refresh_token|jwt_secret|auth_token|authorization|set-cookie|cookie|curp|rfc|ssn|credit_?card|numero_?tarjeta|cvv|process\.env)\b/g;
+
+  for (const regexLog of [regexLogLlama, regexLogTraza]) {
+    for (const m of texto.matchAll(regexLog)) {
+      const campo = m[1];
+      candidatos.push(
+        crearCandidato(
+          'log-leak-sensible',
+          m.index,
+          m.index + m[0].length,
+          m[0],
+          `Posible fuga de campo sensible "${campo}" en sentencia o traza de log.`,
+          { campo }
+        )
+      );
+    }
   }
 
   // 14. Detector de entropía Shannon para secretos opacos no tipados
   if (detectarEntropia && !desactivadas.has('secreto-entropia-alta')) {
-    const regexTokens = new RegExp(`(?<![A-Za-z0-9+/_=-])[A-Za-z0-9+/_=-]{${longitudMinEntropia},160}(?![A-Za-z0-9+/_=-])`, 'g');
+    const regexTokens = new RegExp(
+      `(?<![A-Za-z0-9+/_=-])[A-Za-z0-9+/_-]{${longitudMinEntropia},160}={0,2}(?![A-Za-z0-9+/_=-])`,
+      'g'
+    );
     for (const m of texto.matchAll(regexTokens)) {
       const token = m[0];
       if (REGEX_PLACEHOLDER_SECRETO.test(token)) continue;
       if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(token)) continue;
       if (/^[A-Za-z]+$/.test(token) || /^\d+$/.test(token)) continue;
+      if (esSecuenciaAlfabetaOIdentificador(token)) continue;
       if (contextoPareceHashOIdentificador(texto, m.index, m.index + token.length)) continue;
 
       const { clases, tieneDigito, esHexPuro } = clasificarClasesCaracteres(token);
