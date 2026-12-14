@@ -1411,3 +1411,95 @@ export function evaluarCompuertaPrivacidad(entrada, opciones = {}) {
     reporte,
   };
 }
+
+/**
+ * Formatea un reporte o evaluación de compuerta de privacidad, PII y secretos en
+ * Markdown legible para comentarios de Pull Request y artefactos de CI.
+ *
+ * @param {ReturnType<typeof evaluarCompuertaPrivacidad> | ReturnType<typeof auditarTextoPrivacidad> | ReturnType<typeof auditarDirectorioPrivacidad>} entrada
+ * @returns {string}
+ */
+export function formatearReportePrivacidadMarkdown(entrada) {
+  if (!esObjetoPlano(entrada)) {
+    throw new TypeError('Se requiere un reporte o evaluación de privacidad válida para formatear Markdown.');
+  }
+
+  const esEvaluacion = Object.hasOwn(entrada, 'aprobada') && esObjetoPlano(entrada.reporte);
+  const reporte = esEvaluacion ? entrada.reporte : entrada;
+  const estado = esEvaluacion
+    ? entrada.aprobada
+      ? 'APROBADA'
+      : 'RECHAZADA'
+    : reporte.resumenHallazgos.criticas === 0 && reporte.resumenHallazgos.altas === 0
+      ? 'SALUDABLE'
+      : 'CON HALLAZGOS';
+
+  const lineas = [
+    `## Auditoría de Privacidad, PII y Secretos — **${estado}**`,
+    '',
+  ];
+
+  if (typeof reporte.directorio === 'string') {
+    lineas.push(
+      `- **Directorio:** \`${reporte.directorio}\` (${reporte.totalArchivos} archivos auditados · ${reporte.archivosOmitidos} omitidos · ${reporte.archivosConHallazgos} con hallazgos)`
+    );
+  } else if (typeof reporte.archivo === 'string') {
+    lineas.push(`- **Archivo:** \`${reporte.archivo}\` (${reporte.totalLineas} líneas)`);
+  } else {
+    lineas.push(`- **Alcance:** Texto en memoria (${reporte.totalLineas} líneas)`);
+  }
+
+  lineas.push(
+    `- **Puntaje de Privacidad:** ${reporte.puntajePrivacidad}/100 (${reporte.clasificacion})`,
+    `- **Hallazgos:** ${reporte.resumenHallazgos.total} (${reporte.resumenHallazgos.criticas} críticas · ${reporte.resumenHallazgos.altas} altas · ${reporte.resumenHallazgos.medias} medias · ${reporte.resumenHallazgos.bajas} bajas)`,
+    `- **Por Categoría:** ${reporte.conteoPorCategoria.secreto ?? 0} secretos · ${reporte.conteoPorCategoria.pii ?? 0} PII · ${reporte.conteoPorCategoria['log-leak'] ?? 0} fugas en logs`
+  );
+
+  if (esEvaluacion && Array.isArray(entrada.violaciones) && entrada.violaciones.length > 0) {
+    lineas.push('', '### Violaciones de Compuerta', '');
+    for (const v of entrada.violaciones) {
+      lineas.push(`- ${v}`);
+    }
+  }
+
+  if (Array.isArray(reporte.archivos)) {
+    const conHallazgos = reporte.archivos.filter((a) => a.resumenHallazgos.total > 0);
+    if (conHallazgos.length > 0) {
+      lineas.push(
+        '',
+        '### Resumen por Archivo',
+        '',
+        '| Archivo | Puntaje | Total | Críticas | Altas | Medias | Bajas |',
+        '|---|---:|---:|---:|---:|---:|---:|'
+      );
+      for (const a of conHallazgos.slice(0, 20)) {
+        lineas.push(
+          `| \`${a.archivo.replaceAll('|', '\\|')}\` | ${a.puntajePrivacidad}/100 | ${a.resumenHallazgos.total} | ${a.resumenHallazgos.criticas} | ${a.resumenHallazgos.altas} | ${a.resumenHallazgos.medias} | ${a.resumenHallazgos.bajas} |`
+        );
+      }
+    }
+  }
+
+  if (Array.isArray(reporte.hallazgos) && reporte.hallazgos.length > 0) {
+    lineas.push(
+      '',
+      '### Hallazgos Detectados',
+      '',
+      '| Ubicación | Categoría | Regla | Severidad | Muestra | Detalle |',
+      '|---|---|---|---|---|---|'
+    );
+    for (const h of reporte.hallazgos.slice(0, 30)) {
+      const ubicacion = `${h.archivo ?? 'entrada'}:${h.linea}:${h.columna}`;
+      const muestra = h.muestraEnmascarada.replaceAll('|', '\\|');
+      const detalle = h.detalle.replaceAll('|', '\\|');
+      lineas.push(
+        `| \`${ubicacion}\` | ${h.categoria} | \`${h.regla}\` | ${h.severidad.toUpperCase()} | \`${muestra}\` | ${detalle} |`
+      );
+    }
+    if (reporte.hallazgos.length > 30) {
+      lineas.push('', `_Se muestran los primeros 30 de ${reporte.hallazgos.length} hallazgos totales._`);
+    }
+  }
+
+  return lineas.join('\n');
+}

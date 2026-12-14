@@ -109,3 +109,19 @@ export {
   evaluarCompuertaOpenApi,
   formatearReporteOpenApiMarkdown,
 } from './auditor-openapi.js';
+
+export {
+  REGLAS_PRIVACIDAD,
+  enmascararValor,
+  calcularEntropiaShannon,
+  validarTarjetaLuhn,
+  validarCurp,
+  validarRfc,
+  validarIban,
+  auditarTextoPrivacidad,
+  redactarTextoSensible,
+  auditarArchivoPrivacidad,
+  auditarDirectorioPrivacidad,
+  evaluarCompuertaPrivacidad,
+  formatearReportePrivacidadMarkdown,
+} from './auditor-privacidad.js';
