@@ -50,6 +50,46 @@ export const REGLAS_RESILIENCIA_RED = Object.freeze({
     sugerencia:
       'Limitar maxRetries a un rango seguro (<= 5) combinado con backoff exponencial y jitter.',
   }),
+  'backoff-sin-jitter': Object.freeze({
+    id: 'backoff-sin-jitter',
+    categoria: 'backoff',
+    severidad: 'alta',
+    penalizacion: 18,
+    descripcion:
+      'Política o bucle de reintentos con espera fija o determinista sin jitter aleatorio (riesgo de efecto manada / thundering herd).',
+    sugerencia:
+      'Aplicar backoff exponencial con Full Jitter o Decorrelated Jitter para dispersar las oleadas de reintentos.',
+  }),
+  'reintento-no-idempotente': Object.freeze({
+    id: 'reintento-no-idempotente',
+    categoria: 'idempotencia',
+    severidad: 'critica',
+    penalizacion: 25,
+    descripcion:
+      'Reintento automático habilitado sobre método no idempotente (POST o PATCH) sin cabecera Idempotency-Key ni guardia explícita.',
+    sugerencia:
+      'Excluir POST/PATCH de los reintentos o inyectar una cabecera única Idempotency-Key por operación.',
+  }),
+  'circuit-breaker-ausente': Object.freeze({
+    id: 'circuit-breaker-ausente',
+    categoria: 'circuit-breaker',
+    severidad: 'alta',
+    penalizacion: 16,
+    descripcion:
+      'Cliente HTTP o política de reintentos sin patrón Circuit Breaker (umbral de fallos, apertura y recuperación half-open).',
+    sugerencia:
+      'Integrar un disyuntor (CircuitBreaker / opossum / cockatiel) con failureThreshold y resetTimeoutMs.',
+  }),
+  'fallback-ausente': Object.freeze({
+    id: 'fallback-ausente',
+    categoria: 'fallback',
+    severidad: 'media',
+    penalizacion: 12,
+    descripcion:
+      'Llamada HTTP o política de resiliencia sin manejo de fallo try/catch ni estrategia de degradación controlada (fallback).',
+    sugerencia:
+      'Capturar errores de transporte y devolver una respuesta degradada segura, caché local o error de dominio controlado.',
+  }),
 });
 
 const PALABRAS_CLAVE_DESPUES_REGEX = new Set([
@@ -114,6 +154,18 @@ const METODOS_CLIENTE_HTTP = new Set([
   'options',
   'request',
 ]);
+
+const METODOS_HTTP_VALIDOS = new Set([
+  'GET',
+  'POST',
+  'PUT',
+  'PATCH',
+  'DELETE',
+  'HEAD',
+  'OPTIONS',
+]);
+
+const METODOS_NO_IDEMPOTENTES = new Set(['POST', 'PATCH']);
 
 const CLIENTES_FABRICA_HTTP = new Set(['axios', 'got', 'ky']);
 const WRAPPERS_REINTENTO = new Set([
@@ -199,7 +251,11 @@ const CLAVES_INDICADOR_RED = new Set([
 const PRIORIDAD_REGLAS = Object.freeze([
   'cliente-sin-timeout',
   'reintentos-infinitos',
+  'reintento-no-idempotente',
+  'backoff-sin-jitter',
+  'circuit-breaker-ausente',
   'reintentos-excesivos',
+  'fallback-ausente',
   'timeout-excesivo',
 ]);
 
@@ -645,6 +701,23 @@ function evaluarBooleanoONuloEstatico(tokens, inicio, fin) {
   return undefined;
 }
 
+function evaluarCadenaEstatica(tokens, inicio, fin) {
+  if (inicio !== fin) return null;
+  const tk = tokens[inicio];
+  return tk.tipo === 'cadena' ? tk.valor : null;
+}
+
+function evaluarArregloCadenasEstatico(tokens, inicio, fin) {
+  if (tokens[inicio]?.valor !== '[' || tokens[fin]?.valor !== ']') return [];
+  const partes = dividirArgumentos(tokens, inicio, fin);
+  const salida = [];
+  for (const p of partes) {
+    const cad = evaluarCadenaEstatica(tokens, p.inicio, p.fin);
+    if (cad !== null) salida.push(cad);
+  }
+  return salida;
+}
+
 function construirMapaObjetosLocales(tokens) {
   const objetosLocales = new Map();
   for (let i = 0; i < tokens.length - 4; i += 1) {
@@ -869,6 +942,311 @@ function inspeccionarTimeoutEnPropiedades(props, { controladores, senales }, tok
     lineaHallazgo,
     columnaHallazgo,
   };
+}
+
+function inspeccionarMetodosEnPropiedades(props, tokens) {
+  const metodos = new Set();
+  for (const clave of ['method', 'methods', 'retrymethods', 'metodosreintento', 'retryonmethods']) {
+    const p = props.get(clave);
+    if (!p) continue;
+    const cad = evaluarCadenaEstatica(tokens, p.valorInicio, p.valorFin);
+    if (cad) {
+      const m = cad.trim().toUpperCase();
+      if (METODOS_HTTP_VALIDOS.has(m)) metodos.add(m);
+    } else if (tokens[p.valorInicio]?.valor === '[') {
+      for (const item of evaluarArregloCadenasEstatico(tokens, p.valorInicio, p.valorFin)) {
+        const m = item.trim().toUpperCase();
+        if (METODOS_HTTP_VALIDOS.has(m)) metodos.add(m);
+      }
+    }
+  }
+  return metodos;
+}
+
+function tieneIdempotencyKeyEnProps(props, tokens) {
+  if (!props) return false;
+  for (const clave of ['idempotencykey', 'requireidempotencykey', 'usaridempotencykey', 'idempotency']) {
+    const p = props.get(clave);
+    if (!p) continue;
+    const boolVal = evaluarBooleanoONuloEstatico(tokens, p.valorInicio, p.valorFin);
+    const cad = evaluarCadenaEstatica(tokens, p.valorInicio, p.valorFin);
+    if (boolVal === true) return true;
+    if (cad !== null && cad.trim().length > 0) return true;
+    if (boolVal === undefined && cad === null) return true;
+  }
+
+  const propHeaders = props.get('headers');
+  if (propHeaders && tokens[propHeaders.valorInicio]?.valor === '{') {
+    const cierreH = encontrarCierre(tokens, propHeaders.valorInicio, '{', '}');
+    if (cierreH !== -1) {
+      const hProps = extraerPropiedadesObjeto(tokens, propHeaders.valorInicio, cierreH);
+      for (const k of ['idempotency-key', 'x-idempotency-key', 'idempotency_key', 'idempotencykey']) {
+        const hp = hProps.get(k);
+        if (!hp) continue;
+        const boolVal = evaluarBooleanoONuloEstatico(tokens, hp.valorInicio, hp.valorFin);
+        const cad = evaluarCadenaEstatica(tokens, hp.valorInicio, hp.valorFin);
+        if (boolVal === null || boolVal === false) continue;
+        if (cad !== null && cad.trim() === '') continue;
+        return true;
+      }
+    }
+  }
+
+  return false;
+}
+
+function rangoTieneIdempotencyKey(tokens, inicio, fin) {
+  for (let i = Math.max(0, inicio); i <= Math.min(tokens.length - 1, fin); i += 1) {
+    const tk = tokens[i];
+    if (tk.tipo === 'cadena' && /^(?:x-)?idempotency[-_]?key$/i.test(tk.valor)) {
+      return true;
+    }
+    if (tk.tipo === 'ident' && /^(?:idempotencyKey|requireIdempotencyKey|usarIdempotencyKey)$/i.test(tk.valor)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function identificarFuncionesConJitter(funciones, tokens) {
+  const conJitter = new Set();
+  for (const fn of funciones) {
+    if (!fn.nombre) continue;
+    if (rangoTieneJitter(tokens, fn.cuerpoInicio, fn.cuerpoFin, new Set())) {
+      conJitter.add(fn.nombre);
+    }
+  }
+  return conJitter;
+}
+
+function rangoTieneJitter(tokens, inicio, fin, funcionesConJitter) {
+  for (let i = Math.max(0, inicio); i <= Math.min(tokens.length - 1, fin); i += 1) {
+    const tk = tokens[i];
+    if (
+      tk.tipo === 'ident' &&
+      tk.valor === 'Math' &&
+      tokens[i + 1]?.valor === '.' &&
+      tokens[i + 2]?.valor === 'random'
+    ) {
+      return true;
+    }
+    if (
+      tk.tipo === 'ident' &&
+      (tk.valor === 'randomInt' ||
+        tk.valor === 'siguienteFloat' ||
+        tk.valor === 'simularBackoffJitters' ||
+        tk.valor === 'fullJitter' ||
+        tk.valor === 'equalJitter' ||
+        tk.valor === 'decorrelatedJitter' ||
+        funcionesConJitter.has(tk.valor))
+    ) {
+      return true;
+    }
+    if (tk.tipo === 'ident' && (tk.valor === 'randomize' || tk.valor === 'jitter')) {
+      if (tokens[i + 1]?.valor === ':' || tokens[i + 1]?.valor === '=') {
+        const valBool = evaluarBooleanoONuloEstatico(tokens, i + 2, i + 2);
+        const valCad = evaluarCadenaEstatica(tokens, i + 2, i + 2);
+        const valNum = evaluarNumeroEstatico(tokens, i + 2, i + 2);
+        if (valBool === false || valBool === null || valNum === 0) continue;
+        if (valCad !== null && /^(?:none|ninguno|sin-jitter|false)$/i.test(valCad.trim())) continue;
+        return true;
+      }
+      if (tokens[i + 1]?.valor === '(') return true;
+      continue;
+    }
+    if (
+      tk.tipo === 'cadena' &&
+      /^(?:full-jitter|equal-jitter|decorrelated-jitter|exponential-jitter|full|equal|decorrelated)$/i.test(
+        tk.valor.trim()
+      )
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function inspeccionarBackoffSinJitterEnProps(props, tokens, funcionesConJitter) {
+  const propJitter = props.get('jitter') ?? props.get('jittermode');
+  const propRandomize = props.get('randomize');
+  const propBackoff = props.get('backoff') ?? props.get('backoffstrategy') ?? props.get('strategy');
+  const propDelay =
+    props.get('retrydelay') ??
+    props.get('retrydelayms') ??
+    props.get('delayms') ??
+    props.get('basedelayms') ??
+    props.get('mintimeout') ??
+    props.get('backoffms');
+
+  let jitterExplicito = null;
+  if (propJitter) {
+    const b = evaluarBooleanoONuloEstatico(tokens, propJitter.valorInicio, propJitter.valorFin);
+    const n = evaluarNumeroEstatico(tokens, propJitter.valorInicio, propJitter.valorFin);
+    const c = evaluarCadenaEstatica(tokens, propJitter.valorInicio, propJitter.valorFin);
+    if (b === false || b === null || n === 0 || (c !== null && /^(?:none|ninguno|sin-jitter|false)$/i.test(c.trim()))) {
+      jitterExplicito = false;
+    } else if (
+      b === true ||
+      (n !== null && n > 0) ||
+      (c !== null && /^(?:full|equal|decorrelated|full-jitter|equal-jitter|decorrelated-jitter)$/i.test(c.trim())) ||
+      rangoTieneJitter(tokens, propJitter.valorInicio, propJitter.valorFin, funcionesConJitter)
+    ) {
+      jitterExplicito = true;
+    }
+  }
+
+  if (propRandomize) {
+    const b = evaluarBooleanoONuloEstatico(tokens, propRandomize.valorInicio, propRandomize.valorFin);
+    if (b === false) jitterExplicito = false;
+    else if (b === true) jitterExplicito = true;
+  }
+
+  if (jitterExplicito === false) {
+    return { sinJitter: true, linea: propJitter?.linea ?? propRandomize?.linea ?? 1, columna: propJitter?.columna ?? propRandomize?.columna ?? 1 };
+  }
+
+  if (propBackoff) {
+    const c = evaluarCadenaEstatica(tokens, propBackoff.valorInicio, propBackoff.valorFin);
+    if (c !== null) {
+      const norm = c.trim().toLowerCase();
+      if (['fixed', 'constant', 'fijo', 'linear', 'lineal'].includes(norm)) {
+        return { sinJitter: true, linea: propBackoff.linea, columna: propBackoff.columna };
+      }
+      if (/jitter|decorrelated|random/.test(norm)) {
+        return { sinJitter: false };
+      }
+      if (norm === 'exponential' || norm === 'exponencial') {
+        if (jitterExplicito !== true) {
+          return { sinJitter: true, linea: propBackoff.linea, columna: propBackoff.columna };
+        }
+      }
+    }
+  }
+
+  if (propDelay) {
+    const tieneJitterEnDelay = rangoTieneJitter(tokens, propDelay.valorInicio, propDelay.valorFin, funcionesConJitter);
+    if (tieneJitterEnDelay) return { sinJitter: false };
+    if (jitterExplicito !== true) {
+      return { sinJitter: true, linea: propDelay.linea, columna: propDelay.columna };
+    }
+  }
+
+  let tieneRetriesActivos = false;
+  for (const k of CLAVES_REINTENTOS) {
+    const p = props.get(k);
+    if (!p) continue;
+    const n = evaluarNumeroEstatico(tokens, p.valorInicio, p.valorFin);
+    const b = evaluarBooleanoONuloEstatico(tokens, p.valorInicio, p.valorFin);
+    if (b === true || (n !== null && n > 0)) {
+      tieneRetriesActivos = true;
+      break;
+    }
+  }
+
+  if (tieneRetriesActivos && jitterExplicito !== true) {
+    const primera = props.values().next().value;
+    return { sinJitter: true, linea: primera?.linea ?? 1, columna: primera?.columna ?? 1 };
+  }
+
+  return { sinJitter: false };
+}
+
+function detectarCircuitBreakerEnTokens(tokens) {
+  let tieneCircuitBreakerActivo = false;
+  let tieneCircuitBreakerDeshabilitado = false;
+
+  for (let i = 0; i < tokens.length; i += 1) {
+    const tk = tokens[i];
+    if (tk.tipo !== 'ident') continue;
+
+    if (/^(?:circuitBreaker|circuit_breaker|breaker)$/i.test(tk.valor) && tokens[i + 1]?.valor === ':') {
+      const boolVal = evaluarBooleanoONuloEstatico(tokens, i + 2, i + 2);
+      if (boolVal === false || boolVal === null) {
+        tieneCircuitBreakerDeshabilitado = true;
+        continue;
+      }
+      if (tokens[i + 2]?.valor === '{') {
+        const cierre = encontrarCierre(tokens, i + 2, '{', '}');
+        if (cierre !== -1) {
+          const subProps = extraerPropiedadesObjeto(tokens, i + 2, cierre);
+          const en = subProps.get('enabled') ?? subProps.get('activo');
+          if (en && evaluarBooleanoONuloEstatico(tokens, en.valorInicio, en.valorFin) === false) {
+            tieneCircuitBreakerDeshabilitado = true;
+            continue;
+          }
+        }
+      }
+      tieneCircuitBreakerActivo = true;
+      continue;
+    }
+
+    if (
+      /^(?:CircuitBreaker|createCircuitBreaker|opossum|cockatiel|failureThreshold|errorThresholdPercentage|resetTimeoutMs|halfOpen|HALF_OPEN|disyuntor)$/i.test(
+        tk.valor
+      )
+    ) {
+      tieneCircuitBreakerActivo = true;
+    }
+  }
+
+  return { tieneCircuitBreakerActivo, tieneCircuitBreakerDeshabilitado };
+}
+
+function calcularBloquesTryCatch(tokens) {
+  const bloques = [];
+  for (let i = 0; i < tokens.length - 1; i += 1) {
+    if (tokens[i].tipo === 'ident' && tokens[i].valor === 'try' && tokens[i + 1]?.valor === '{') {
+      const cierreTry = encontrarCierre(tokens, i + 1, '{', '}');
+      if (cierreTry === -1) continue;
+      if (tokens[cierreTry + 1]?.valor !== 'catch') continue;
+
+      let cursor = cierreTry + 2;
+      if (tokens[cursor]?.valor === '(') {
+        const cierreParam = encontrarCierre(tokens, cursor, '(', ')');
+        if (cierreParam === -1) continue;
+        cursor = cierreParam + 1;
+      }
+      if (tokens[cursor]?.valor !== '{') continue;
+      const cierreCatch = encontrarCierre(tokens, cursor, '{', '}');
+      if (cierreCatch === -1) continue;
+
+      const catchTokens = tokens.slice(cursor + 1, cierreCatch);
+      const tieneReturn = catchTokens.some((t) => t.tipo === 'ident' && t.valor === 'return');
+      const tieneFallbackCall = catchTokens.some(
+        (t) => t.tipo === 'ident' && /(?:fallback|degrad|cache|default|recuperar|alternativa)/i.test(t.valor)
+      );
+      const soloThrow = catchTokens.length > 0 && !tieneReturn && !tieneFallbackCall && catchTokens.some((t) => t.valor === 'throw');
+
+      bloques.push({
+        tryInicio: i + 2,
+        tryFin: cierreTry - 1,
+        catchInicio: cursor + 1,
+        catchFin: cierreCatch - 1,
+        tieneFallbackEfectivo: catchTokens.length > 0 && !soloThrow,
+      });
+    }
+  }
+  return bloques;
+}
+
+function llamadaTieneFallback(llamada, tokens, bloquesTryCatch, archivoTieneFallbackGlobal) {
+  if (archivoTieneFallbackGlobal) return true;
+
+  // .catch(...) encadenado tras la llamada HTTP
+  for (let j = llamada.tokenFin + 1; j < Math.min(tokens.length - 2, llamada.tokenFin + 12); j += 1) {
+    if (tokens[j].valor === ';' || tokens[j].valor === '}') break;
+    if (tokens[j].valor === '.' && tokens[j + 1]?.valor === 'catch' && tokens[j + 2]?.valor === '(') {
+      return true;
+    }
+  }
+
+  for (const b of bloquesTryCatch) {
+    if (llamada.tokenInicio >= b.tryInicio && llamada.tokenFin <= b.tryFin && b.tieneFallbackEfectivo) {
+      return true;
+    }
+  }
+
+  return false;
 }
 
 function calcularRangosBloquesControl(tokens) {
@@ -1250,6 +1628,183 @@ function evaluarReintentosPolitica(nodo, { archivo, cliente, maxReintentos, cand
   return { habilitado: Boolean(subRetry && subRetry.valor === true) };
 }
 
+function extraerMetodosPolitica(nodo) {
+  const metodos = new Set();
+  const subRetry = buscarClaveInsensible(nodo, ['retry', 'retrypolicy', 'retryconfig']);
+  for (const fuente of [nodo, subRetry && esObjetoPlano(subRetry.valor) ? subRetry.valor : null]) {
+    if (!fuente) continue;
+    const hit = buscarClaveInsensible(fuente, ['method', 'methods', 'retrymethods', 'metodosreintento', 'retryonmethods']);
+    if (!hit) continue;
+    if (typeof hit.valor === 'string') {
+      const m = hit.valor.trim().toUpperCase();
+      if (METODOS_HTTP_VALIDOS.has(m)) metodos.add(m);
+    } else if (Array.isArray(hit.valor)) {
+      for (const item of hit.valor) {
+        if (typeof item === 'string') {
+          const m = item.trim().toUpperCase();
+          if (METODOS_HTTP_VALIDOS.has(m)) metodos.add(m);
+        }
+      }
+    }
+  }
+  return metodos;
+}
+
+function politicaTieneIdempotencyKey(nodo) {
+  const subRetry = buscarClaveInsensible(nodo, ['retry', 'retrypolicy', 'retryconfig']);
+  for (const fuente of [nodo, subRetry && esObjetoPlano(subRetry.valor) ? subRetry.valor : null]) {
+    if (!fuente) continue;
+    const hitKey = buscarClaveInsensible(fuente, ['idempotencykey', 'requireidempotencykey', 'usaridempotencykey', 'idempotency']);
+    if (hitKey && (hitKey.valor === true || (typeof hitKey.valor === 'string' && hitKey.valor.trim().length > 0))) {
+      return true;
+    }
+    const hitHeaders = buscarClaveInsensible(fuente, ['headers', 'cabeceras']);
+    if (hitHeaders && esObjetoPlano(hitHeaders.valor)) {
+      for (const [k, v] of Object.entries(hitHeaders.valor)) {
+        if (/^(?:x-)?idempotency[-_]?key$/i.test(k) && v !== false && v !== null && String(v).trim() !== '') {
+          return true;
+        }
+      }
+    } else if (hitHeaders && Array.isArray(hitHeaders.valor)) {
+      for (const item of hitHeaders.valor) {
+        if (typeof item === 'string' && /^(?:x-)?idempotency[-_]?key$/i.test(item.trim())) return true;
+        if (esObjetoPlano(item) && typeof item.name === 'string' && /^(?:x-)?idempotency[-_]?key$/i.test(item.name.trim())) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+function evaluarBackoffJitterPolitica(nodo, retryInfo, { archivo, cliente, candidatos }) {
+  const subRetry = buscarClaveInsensible(nodo, ['retry', 'retrypolicy', 'retryconfig']);
+  const objetivo = subRetry && esObjetoPlano(subRetry.valor) ? subRetry.valor : nodo;
+  const hitJitter = buscarClaveInsensible(objetivo, ['jitter', 'jittermode', 'randomize']) ?? buscarClaveInsensible(nodo, ['jitter', 'jittermode', 'randomize']);
+  const hitBackoff = buscarClaveInsensible(objetivo, ['backoff', 'backoffstrategy', 'strategy']) ?? buscarClaveInsensible(nodo, ['backoff', 'backoffstrategy', 'strategy']);
+  const hitDelay = buscarClaveInsensible(objetivo, ['retrydelay', 'retrydelayms', 'delayms', 'basedelayms', 'mintimeout', 'backoffms']);
+
+  if (!retryInfo.habilitado && !hitBackoff && !hitDelay && !hitJitter) return;
+
+  let jitterActivo = null;
+  if (hitJitter) {
+    const v = hitJitter.valor;
+    if (v === false || v === null || v === 0 || (typeof v === 'string' && /^(?:none|ninguno|sin-jitter|false)$/i.test(v.trim()))) {
+      jitterActivo = false;
+    } else if (v === true || (typeof v === 'number' && v > 0) || (typeof v === 'string' && v.trim().length > 0)) {
+      jitterActivo = true;
+    }
+  }
+
+  if (jitterActivo === false) {
+    candidatos.push(
+      crearHallazgo('backoff-sin-jitter', {
+        archivo,
+        cliente,
+        detalle: `Política "${cliente}" deshabilita jitter (${hitJitter.clave}=${String(hitJitter.valor)}), exponiendo a thundering herd.`,
+      })
+    );
+    return;
+  }
+
+  if (hitBackoff && typeof hitBackoff.valor === 'string') {
+    const norm = hitBackoff.valor.trim().toLowerCase();
+    if (['fixed', 'constant', 'fijo', 'linear', 'lineal'].includes(norm)) {
+      candidatos.push(
+        crearHallazgo('backoff-sin-jitter', {
+          archivo,
+          cliente,
+          detalle: `Política "${cliente}" utiliza backoff "${hitBackoff.valor}" sin dispersión aleatoria.`,
+        })
+      );
+      return;
+    }
+    if (/jitter|decorrelated|random/.test(norm)) {
+      return;
+    }
+  }
+
+  if ((retryInfo.habilitado || hitBackoff || hitDelay) && jitterActivo !== true) {
+    candidatos.push(
+      crearHallazgo('backoff-sin-jitter', {
+        archivo,
+        cliente,
+        detalle: `Política "${cliente}" configura reintentos/backoff sin jitter activo.`,
+      })
+    );
+  }
+}
+
+function evaluarIdempotenciaPolitica(nodo, retryInfo, { archivo, cliente, candidatos }) {
+  if (!retryInfo.habilitado) return;
+  const metodos = extraerMetodosPolitica(nodo);
+  const riesgosos = [...metodos].filter((m) => METODOS_NO_IDEMPOTENTES.has(m));
+  if (riesgosos.length === 0) return;
+
+  if (!politicaTieneIdempotencyKey(nodo)) {
+    candidatos.push(
+      crearHallazgo('reintento-no-idempotente', {
+        archivo,
+        cliente,
+        detalle: `Política "${cliente}" reintenta método(s) no idempotente(s) (${riesgosos.join(', ')}) sin cabecera Idempotency-Key.`,
+      })
+    );
+  }
+}
+
+function evaluarCircuitBreakerPolitica(nodo, { archivo, cliente, candidatos }) {
+  const hitCb = buscarClaveInsensible(nodo, ['circuitbreaker', 'circuit_breaker', 'breaker']);
+  if (!hitCb || hitCb.valor === false || hitCb.valor === null) {
+    candidatos.push(
+      crearHallazgo('circuit-breaker-ausente', {
+        archivo,
+        cliente,
+        detalle: `Política "${cliente}" no habilita protección Circuit Breaker.`,
+      })
+    );
+    return;
+  }
+  if (esObjetoPlano(hitCb.valor)) {
+    const deshabilitado = hitCb.valor.enabled === false || hitCb.valor.activo === false;
+    const tieneConfig =
+      hitCb.valor.enabled === true ||
+      hitCb.valor.activo === true ||
+      typeof hitCb.valor.failureThreshold === 'number' ||
+      typeof hitCb.valor.errorThresholdPercentage === 'number' ||
+      typeof hitCb.valor.threshold === 'number' ||
+      typeof hitCb.valor.resetTimeoutMs === 'number';
+    if (deshabilitado || !tieneConfig) {
+      candidatos.push(
+        crearHallazgo('circuit-breaker-ausente', {
+          archivo,
+          cliente,
+          detalle: `Política "${cliente}" declara Circuit Breaker deshabilitado o sin umbrales (failureThreshold / resetTimeoutMs).`,
+        })
+      );
+    }
+  }
+}
+
+function evaluarFallbackPolitica(nodo, { archivo, cliente, candidatos }) {
+  const hitFb = buscarClaveInsensible(nodo, [
+    'fallback',
+    'onfallback',
+    'degradedresponse',
+    'valorfallback',
+    'cachefallback',
+    'manejoerror',
+  ]);
+  if (!hitFb || hitFb.valor === false || hitFb.valor === null || hitFb.valor === '') {
+    candidatos.push(
+      crearHallazgo('fallback-ausente', {
+        archivo,
+        cliente,
+        detalle: `Política "${cliente}" carece de estrategia fallback o respuesta degradada controlada.`,
+      })
+    );
+  }
+}
+
 function finalizarReporteResiliencia(hallazgosBrutos, { archivo, totalClientesDetectados, reglasDesactivadas }) {
   const desactivadas = new Set(reglasDesactivadas);
   const hallazgos = hallazgosBrutos
@@ -1377,10 +1932,30 @@ export function auditarPoliticaResilienciaRed(politica, opciones = {}) {
       maxTimeoutMs,
       candidatos,
     });
-    evaluarReintentosPolitica(nodo.datos, {
+    const retryInfo = evaluarReintentosPolitica(nodo.datos, {
       archivo,
       cliente: String(nodo.nombre),
       maxReintentos,
+      candidatos,
+    });
+    evaluarBackoffJitterPolitica(nodo.datos, retryInfo, {
+      archivo,
+      cliente: String(nodo.nombre),
+      candidatos,
+    });
+    evaluarIdempotenciaPolitica(nodo.datos, retryInfo, {
+      archivo,
+      cliente: String(nodo.nombre),
+      candidatos,
+    });
+    evaluarCircuitBreakerPolitica(nodo.datos, {
+      archivo,
+      cliente: String(nodo.nombre),
+      candidatos,
+    });
+    evaluarFallbackPolitica(nodo.datos, {
+      archivo,
+      cliente: String(nodo.nombre),
       candidatos,
     });
   }
@@ -1454,6 +2029,12 @@ export function auditarCodigoResilienciaRed(codigo, opciones = {}) {
   const objetosLocales = construirMapaObjetosLocales(tokens);
   const contextoAbort = construirMapaAbortSignals(tokens);
   const { bucles, funciones } = calcularRangosBloquesControl(tokens);
+  const funcionesConJitter = identificarFuncionesConJitter(funciones, tokens);
+  const bloquesTryCatch = calcularBloquesTryCatch(tokens);
+  const { tieneCircuitBreakerActivo } = detectarCircuitBreakerEnTokens(tokens);
+  const archivoTieneFallbackGlobal = tokens.some(
+    (t) => t.tipo === 'ident' && /^(?:onFallback|fallbackFn|degradedResponse|cacheFallback)$/i.test(t.valor)
+  );
 
   const instanciasCliente = new Map();
   const llamadasHttp = [];
@@ -1478,18 +2059,21 @@ export function auditarCodigoResilienciaRed(codigo, opciones = {}) {
       if (cierre !== -1) {
         const args = dividirArgumentos(tokens, i + 6, cierre);
         let timeoutInfo = { tieneControlTimeout: false, timeoutExplicito: null, timeoutInvalido: false };
+        let tieneIdempotencyKeyInst = false;
         if (args[0] && tokens[args[0].inicio]?.valor === '{') {
           const cierreObj = encontrarCierre(tokens, args[0].inicio, '{', '}');
           if (cierreObj !== -1) {
             iniciosOpcionesAuditadas.add(args[0].inicio);
             const props = extraerPropiedadesObjeto(tokens, args[0].inicio, cierreObj);
             timeoutInfo = inspeccionarTimeoutEnPropiedades(props, contextoAbort, tokens);
+            tieneIdempotencyKeyInst = tieneIdempotencyKeyEnProps(props, tokens);
           }
         }
         instanciasCliente.set(nombreInst, {
           fabrica: tokens[i + 3].valor,
           linea: tk.linea,
           columna: tk.columna,
+          tieneIdempotencyKey: tieneIdempotencyKeyInst,
           ...timeoutInfo,
         });
       }
@@ -1697,6 +2281,77 @@ export function auditarCodigoResilienciaRed(codigo, opciones = {}) {
       );
     }
 
+    const metodosCall = props ? inspeccionarMetodosEnPropiedades(props, tokens) : new Set();
+    if (tipoCliente.includes('.')) {
+      const sufijo = tipoCliente.split('.').at(-1).toUpperCase();
+      if (METODOS_HTTP_VALIDOS.has(sufijo)) metodosCall.add(sufijo);
+    }
+    const tieneIdempotencyCall =
+      (props ? tieneIdempotencyKeyEnProps(props, tokens) : false) || Boolean(instanciaBase?.tieneIdempotencyKey);
+
+    if (props) {
+      const propRetry = props.get('retry') ?? props.get('retrypolicy');
+      if (propRetry && tokens[propRetry.valorInicio]?.valor === '{') {
+        const cierreR = encontrarCierre(tokens, propRetry.valorInicio, '{', '}');
+        if (cierreR !== -1) {
+          const retryProps = extraerPropiedadesObjeto(tokens, propRetry.valorInicio, cierreR);
+          for (const k of CLAVES_REINTENTOS) {
+            const pr = retryProps.get(k);
+            if (!pr) continue;
+            const n = evaluarNumeroEstatico(tokens, pr.valorInicio, pr.valorFin);
+            const b = evaluarBooleanoONuloEstatico(tokens, pr.valorInicio, pr.valorFin);
+            if (b === true || n === Infinity || (n !== null && n < 0)) {
+              candidatos.push(
+                crearHallazgo('reintentos-infinitos', {
+                  archivo,
+                  linea: pr.linea,
+                  columna: pr.columna,
+                  cliente: tipoCliente,
+                  detalle: `Opción retry de "${tipoCliente}" fija ${pr.claveOriginal} infinito o sin cota.`,
+                })
+              );
+            } else if (n !== null && n > maxReintentos) {
+              candidatos.push(
+                crearHallazgo('reintentos-excesivos', {
+                  archivo,
+                  linea: pr.linea,
+                  columna: pr.columna,
+                  cliente: tipoCliente,
+                  detalle: `Opción retry de "${tipoCliente}" fija ${pr.claveOriginal}=${n} (> ${maxReintentos}).`,
+                })
+              );
+            }
+          }
+          const resBk = inspeccionarBackoffSinJitterEnProps(retryProps, tokens, funcionesConJitter);
+          if (resBk.sinJitter) {
+            candidatos.push(
+              crearHallazgo('backoff-sin-jitter', {
+                archivo,
+                linea: resBk.linea,
+                columna: resBk.columna,
+                cliente: tipoCliente,
+                detalle: `Opción retry de "${tipoCliente}" carece de backoff con jitter aleatorio.`,
+              })
+            );
+          }
+          const metRetry = inspeccionarMetodosEnPropiedades(retryProps, tokens);
+          for (const m of metRetry) metodosCall.add(m);
+          const noIdempRetry = [...metodosCall].filter((m) => METODOS_NO_IDEMPOTENTES.has(m));
+          if (noIdempRetry.length > 0 && !tieneIdempotencyCall && !tieneIdempotencyKeyEnProps(retryProps, tokens)) {
+            candidatos.push(
+              crearHallazgo('reintento-no-idempotente', {
+                archivo,
+                linea: propRetry.linea,
+                columna: propRetry.columna,
+                cliente: tipoCliente,
+                detalle: `Opción retry de "${tipoCliente}" reintenta ${noIdempRetry.join(', ')} sin Idempotency-Key.`,
+              })
+            );
+          }
+        }
+      }
+    }
+
     llamadasHttp.push({
       tipoCliente,
       linea: lineaCall,
@@ -1704,15 +2359,20 @@ export function auditarCodigoResilienciaRed(codigo, opciones = {}) {
       tokenInicio: i,
       tokenFin: idxCierraParen,
       props,
+      instanciaBase,
+      metodos: metodosCall,
+      tieneIdempotencyKey: tieneIdempotencyCall,
     });
   }
 
-  // 3. Detectar bucles de reintentos infinitos o excesivos
+  let emitioCircuitBreakerArchivo = false;
+
+  // 3. Detectar bucles de reintentos infinitos, excesivos, sin jitter y POST/PATCH inseguros
   for (const bucle of bucles) {
-    const contieneHttp = llamadasHttp.some(
+    const llamadasEnBucle = llamadasHttp.filter(
       (c) => c.tokenInicio >= bucle.cuerpoInicio && c.tokenFin <= bucle.cuerpoFin
     );
-    if (!contieneHttp) continue;
+    if (llamadasEnBucle.length === 0) continue;
 
     const { esInfinito, limiteExcesivo } = analizarCondicionBucleReintento(bucle, tokens, maxReintentos);
     if (esInfinito) {
@@ -1736,14 +2396,51 @@ export function auditarCodigoResilienciaRed(codigo, opciones = {}) {
         })
       );
     }
+
+    if (!rangoTieneJitter(tokens, bucle.cuerpoInicio, bucle.cuerpoFin, funcionesConJitter)) {
+      candidatos.push(
+        crearHallazgo('backoff-sin-jitter', {
+          archivo,
+          linea: bucle.linea,
+          columna: bucle.columna,
+          cliente: `bucle-${bucle.tipo}`,
+          detalle: `Bucle de reintentos "${bucle.tipo}" carece de jitter aleatorio (riesgo de thundering herd).`,
+        })
+      );
+    }
+
+    const tieneIdemBucle = rangoTieneIdempotencyKey(tokens, bucle.cuerpoInicio, bucle.cuerpoFin);
+    for (const c of llamadasEnBucle) {
+      const noIdempotentes = [...c.metodos].filter((m) => METODOS_NO_IDEMPOTENTES.has(m));
+      if (noIdempotentes.length > 0 && !c.tieneIdempotencyKey && !tieneIdemBucle) {
+        candidatos.push(
+          crearHallazgo('reintento-no-idempotente', {
+            archivo,
+            linea: c.linea,
+            columna: c.columna,
+            cliente: c.tipoCliente,
+            detalle: `Reintento en "${c.tipoCliente}" (${noIdempotentes.join(', ')}) sin cabecera Idempotency-Key.`,
+          })
+        );
+      }
+    }
   }
 
-  // 4. Detectar funciones recursivas de reintento sin guardia
+  // 4. Detectar funciones recursivas de reintento sin guardia, jitter ni idempotencia
   for (const fn of funciones) {
-    const contieneHttp = llamadasHttp.some(
+    const llamadasEnFn = llamadasHttp.filter(
       (c) => c.tokenInicio >= fn.cuerpoInicio && c.tokenFin <= fn.cuerpoFin
     );
-    if (!contieneHttp) continue;
+    if (llamadasEnFn.length === 0) continue;
+
+    const esRecursiva =
+      Boolean(fn.nombre) &&
+      tokens
+        .slice(fn.cuerpoInicio, fn.cuerpoFin)
+        .some((t, idx, arr) => t.tipo === 'ident' && t.valor === fn.nombre && arr[idx + 1]?.valor === '(');
+
+    if (!esRecursiva) continue;
+
     if (esFuncionRecursivaSinCota(fn, tokens)) {
       candidatos.push(
         crearHallazgo('reintentos-infinitos', {
@@ -1755,22 +2452,57 @@ export function auditarCodigoResilienciaRed(codigo, opciones = {}) {
         })
       );
     }
+
+    if (!rangoTieneJitter(tokens, fn.cuerpoInicio, fn.cuerpoFin, funcionesConJitter)) {
+      candidatos.push(
+        crearHallazgo('backoff-sin-jitter', {
+          archivo,
+          linea: fn.linea,
+          columna: fn.columna,
+          cliente: fn.nombre,
+          detalle: `Reintento recursivo en "${fn.nombre}" carece de backoff con jitter aleatorio.`,
+        })
+      );
+    }
+
+    const tieneIdemFn = rangoTieneIdempotencyKey(tokens, fn.cuerpoInicio, fn.cuerpoFin);
+    for (const c of llamadasEnFn) {
+      const noIdempotentes = [...c.metodos].filter((m) => METODOS_NO_IDEMPOTENTES.has(m));
+      if (noIdempotentes.length > 0 && !c.tieneIdempotencyKey && !tieneIdemFn) {
+        candidatos.push(
+          crearHallazgo('reintento-no-idempotente', {
+            archivo,
+            linea: c.linea,
+            columna: c.columna,
+            cliente: c.tipoCliente,
+            detalle: `Reintento recursivo sobre "${c.tipoCliente}" (${noIdempotentes.join(', ')}) sin cabecera Idempotency-Key.`,
+          })
+        );
+      }
+    }
   }
 
   // 5. Detectar wrappers de reintentos (axiosRetry, pRetry, retry, withRetry)
+  const llamadasYaReportadasIdem = new Set();
   for (let i = 0; i < tokens.length - 1; i += 1) {
     const tk = tokens[i];
     if (tk.tipo !== 'ident' || !WRAPPERS_REINTENTO.has(tk.valor) || tokens[i + 1]?.valor !== '(') continue;
     const cierre = encontrarCierre(tokens, i + 1, '(', ')');
     if (cierre === -1) continue;
 
+    const llamadasEnWrapper = llamadasHttp.filter((c) => c.tokenInicio > i && c.tokenFin < cierre);
     const args = dividirArgumentos(tokens, i + 1, cierre);
+    let tienePropsOpciones = false;
+    let wrapperProtegeIdempotentes = false;
+
     for (const arg of args) {
       if (tokens[arg.inicio]?.valor !== '{') continue;
       const cierreObj = encontrarCierre(tokens, arg.inicio, '{', '}');
       if (cierreObj === -1) continue;
+      tienePropsOpciones = true;
       iniciosOpcionesAuditadas.add(arg.inicio);
       const props = extraerPropiedadesObjeto(tokens, arg.inicio, cierreObj);
+
       for (const k of CLAVES_REINTENTOS) {
         const p = props.get(k);
         if (!p) continue;
@@ -1798,6 +2530,93 @@ export function auditarCodigoResilienciaRed(codigo, opciones = {}) {
           );
         }
       }
+
+      const resBackoff = inspeccionarBackoffSinJitterEnProps(props, tokens, funcionesConJitter);
+      if (resBackoff.sinJitter && !rangoTieneJitter(tokens, i + 1, cierre, funcionesConJitter)) {
+        candidatos.push(
+          crearHallazgo('backoff-sin-jitter', {
+            archivo,
+            linea: resBackoff.linea,
+            columna: resBackoff.columna,
+            cliente: tk.valor,
+            detalle: `Configuración "${tk.valor}" utiliza espera fija/determinista sin jitter aleatorio.`,
+          })
+        );
+      }
+
+      const metodosWrapper = inspeccionarMetodosEnPropiedades(props, tokens);
+      const noIdempWrapper = [...metodosWrapper].filter((m) => METODOS_NO_IDEMPOTENTES.has(m));
+      const tieneIdemWrapper = tieneIdempotencyKeyEnProps(props, tokens) || rangoTieneIdempotencyKey(tokens, i + 1, cierre);
+      if (noIdempWrapper.length > 0 && !tieneIdemWrapper) {
+        candidatos.push(
+          crearHallazgo('reintento-no-idempotente', {
+            archivo,
+            linea: tk.linea,
+            columna: tk.columna,
+            cliente: tk.valor,
+            detalle: `Política "${tk.valor}" habilita reintentos sobre ${noIdempWrapper.join(', ')} sin Idempotency-Key.`,
+          })
+        );
+      }
+
+      const propCond = props.get('retrycondition');
+      if (propCond) {
+        const segmento = tokens.slice(propCond.valorInicio, propCond.valorFin + 1).map((t) => t.valor).join('');
+        if (/isIdempotent|isNetworkOrIdempotent/i.test(segmento)) {
+          wrapperProtegeIdempotentes = true;
+        }
+      }
+    }
+
+    if (!tienePropsOpciones && !rangoTieneJitter(tokens, i + 1, cierre, funcionesConJitter)) {
+      candidatos.push(
+        crearHallazgo('backoff-sin-jitter', {
+          archivo,
+          linea: tk.linea,
+          columna: tk.columna,
+          cliente: tk.valor,
+          detalle: `Llamada a "${tk.valor}" sin configuración explícita de backoff con jitter.`,
+        })
+      );
+    }
+
+    const tieneIdemAlcance = rangoTieneIdempotencyKey(tokens, i + 1, cierre);
+    for (const c of llamadasEnWrapper) {
+      const noIdemp = [...c.metodos].filter((m) => METODOS_NO_IDEMPOTENTES.has(m));
+      if (noIdemp.length > 0 && !c.tieneIdempotencyKey && !tieneIdemAlcance && !wrapperProtegeIdempotentes) {
+        llamadasYaReportadasIdem.add(c);
+        candidatos.push(
+          crearHallazgo('reintento-no-idempotente', {
+            archivo,
+            linea: c.linea,
+            columna: c.columna,
+            cliente: c.tipoCliente,
+            detalle: `Llamada "${c.tipoCliente}" (${noIdemp.join(', ')}) dentro de "${tk.valor}" carece de Idempotency-Key.`,
+          })
+        );
+      }
+    }
+
+    // Si es axiosRetry(instancia, ...), revisar si la instancia realiza .post/.patch sin Idempotency-Key
+    if (tk.valor === 'axiosRetry' && args[0] && tokens[args[0].inicio]?.tipo === 'ident' && !wrapperProtegeIdempotentes) {
+      const nombreCliente = tokens[args[0].inicio].valor;
+      for (const c of llamadasHttp) {
+        if (llamadasYaReportadasIdem.has(c)) continue;
+        if (c.tipoCliente === nombreCliente || c.tipoCliente.startsWith(`${nombreCliente}.`)) {
+          const noIdemp = [...c.metodos].filter((m) => METODOS_NO_IDEMPOTENTES.has(m));
+          if (noIdemp.length > 0 && !c.tieneIdempotencyKey) {
+            candidatos.push(
+              crearHallazgo('reintento-no-idempotente', {
+                archivo,
+                linea: c.linea,
+                columna: c.columna,
+                cliente: c.tipoCliente,
+                detalle: `Cliente "${nombreCliente}" con axiosRetry ejecuta ${noIdemp.join(', ')} sin Idempotency-Key.`,
+              })
+            );
+          }
+        }
+      }
     }
   }
 
@@ -1809,9 +2628,9 @@ export function auditarCodigoResilienciaRed(codigo, opciones = {}) {
     if (coincidencias.length < 2) continue;
 
     totalClientesDetectados += 1;
+    const primeraProp = objInfo.props.values().next().value;
     const timeoutRes = inspeccionarTimeoutEnPropiedades(objInfo.props, contextoAbort, tokens);
     if (!timeoutRes.tieneControlTimeout) {
-      const primeraProp = objInfo.props.values().next().value;
       candidatos.push(
         crearHallazgo('cliente-sin-timeout', {
           archivo,
@@ -1859,6 +2678,101 @@ export function auditarCodigoResilienciaRed(codigo, opciones = {}) {
           })
         );
       }
+    }
+
+    const resBackoffObj = inspeccionarBackoffSinJitterEnProps(objInfo.props, tokens, funcionesConJitter);
+    if (resBackoffObj.sinJitter) {
+      candidatos.push(
+        crearHallazgo('backoff-sin-jitter', {
+          archivo,
+          linea: resBackoffObj.linea,
+          columna: resBackoffObj.columna,
+          cliente: 'politica-objeto',
+          detalle: 'Objeto de política de reintentos carece de estrategia con jitter.',
+        })
+      );
+    }
+
+    const metodosObj = inspeccionarMetodosEnPropiedades(objInfo.props, tokens);
+    const noIdempObj = [...metodosObj].filter((m) => METODOS_NO_IDEMPOTENTES.has(m));
+    if (noIdempObj.length > 0 && !tieneIdempotencyKeyEnProps(objInfo.props, tokens)) {
+      candidatos.push(
+        crearHallazgo('reintento-no-idempotente', {
+          archivo,
+          linea: primeraProp?.linea ?? 1,
+          columna: primeraProp?.columna ?? 1,
+          cliente: 'politica-objeto',
+          detalle: `Objeto de política reintenta ${noIdempObj.join(', ')} sin Idempotency-Key.`,
+        })
+      );
+    }
+
+    const propCb = objInfo.props.get('circuitbreaker') ?? objInfo.props.get('circuit_breaker') ?? objInfo.props.get('breaker');
+    if (
+      !propCb ||
+      evaluarBooleanoONuloEstatico(tokens, propCb.valorInicio, propCb.valorFin) === false ||
+      evaluarBooleanoONuloEstatico(tokens, propCb.valorInicio, propCb.valorFin) === null
+    ) {
+      if (!tieneCircuitBreakerActivo) {
+        emitioCircuitBreakerArchivo = true;
+        candidatos.push(
+          crearHallazgo('circuit-breaker-ausente', {
+            archivo,
+            linea: propCb?.linea ?? primeraProp?.linea ?? 1,
+            columna: propCb?.columna ?? primeraProp?.columna ?? 1,
+            cliente: 'politica-objeto',
+            detalle: 'Objeto de política de red no habilita Circuit Breaker.',
+          })
+        );
+      }
+    }
+
+    const propFb = objInfo.props.get('fallback') ?? objInfo.props.get('onfallback') ?? objInfo.props.get('degradedresponse');
+    if (
+      !propFb ||
+      evaluarBooleanoONuloEstatico(tokens, propFb.valorInicio, propFb.valorFin) === false ||
+      evaluarBooleanoONuloEstatico(tokens, propFb.valorInicio, propFb.valorFin) === null
+    ) {
+      if (!archivoTieneFallbackGlobal) {
+        candidatos.push(
+          crearHallazgo('fallback-ausente', {
+            archivo,
+            linea: propFb?.linea ?? primeraProp?.linea ?? 1,
+            columna: propFb?.columna ?? primeraProp?.columna ?? 1,
+            cliente: 'politica-objeto',
+            detalle: 'Objeto de política de red carece de estrategia fallback.',
+          })
+        );
+      }
+    }
+  }
+
+  // 7. Verificar Circuit Breaker global cuando el archivo realiza llamadas HTTP
+  if (!tieneCircuitBreakerActivo && !emitioCircuitBreakerArchivo && (llamadasHttp.length > 0 || instanciasCliente.size > 0)) {
+    const referencia = llamadasHttp[0] ?? instanciasCliente.values().next().value;
+    candidatos.push(
+      crearHallazgo('circuit-breaker-ausente', {
+        archivo,
+        linea: referencia?.linea ?? 1,
+        columna: referencia?.columna ?? 1,
+        cliente: referencia?.tipoCliente ?? referencia?.fabrica ?? 'modulo-http',
+        detalle: 'Módulo con llamadas HTTP externas no implementa protección Circuit Breaker.',
+      })
+    );
+  }
+
+  // 8. Verificar manejo de fallo / fallback por cada llamada HTTP
+  for (const c of llamadasHttp) {
+    if (!llamadaTieneFallback(c, tokens, bloquesTryCatch, archivoTieneFallbackGlobal)) {
+      candidatos.push(
+        crearHallazgo('fallback-ausente', {
+          archivo,
+          linea: c.linea,
+          columna: c.columna,
+          cliente: c.tipoCliente,
+          detalle: `Llamada "${c.tipoCliente}" sin bloque try/catch con recuperación ni estrategia fallback.`,
+        })
+      );
     }
   }
 
