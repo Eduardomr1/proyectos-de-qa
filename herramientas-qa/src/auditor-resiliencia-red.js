@@ -3512,3 +3512,136 @@ export function evaluarCompuertaResilienciaRed(entrada, opciones = {}) {
     reporte,
   };
 }
+
+function construirTablaSimulacionBackoffMarkdown(simulacion, titulo = '### Simulación de Backoff y Jitter') {
+  const p = simulacion.parametros ?? {};
+  const lineas = [
+    titulo,
+    '',
+    `- **Semilla:** \`${simulacion.semilla}\` · **Intentos:** ${p.intentos} · **Base/Máx:** ${p.baseMs}ms / ${p.maxMs}ms (factor ${p.factor}x) · **Clientes concurrentes:** ${p.clientesConcurrentes}`,
+    `- **Mejor Estrategia Recomendada:** \`${simulacion.mejorEstrategiaRecomendada}\``,
+    '',
+    '| Estrategia | Jitter | Colisión Promedio | Colisión Máxima | Total Promedio | Total P95 | Riesgo Thundering Herd |',
+    '|---|---:|---:|---:|---:|---:|---|',
+  ];
+
+  for (const row of simulacion.comparativa) {
+    lineas.push(
+      `| \`${row.estrategia}\` | ${row.usaJitter ? 'Sí' : 'No'} | ${row.colisionPromedioPorc}% | ${row.colisionMaximaPorc}% | ${row.tiempoTotalPromedioMs} ms | ${row.tiempoTotalP95Ms} ms | **${row.riesgoThunderingHerd}** |`
+    );
+  }
+
+  return lineas;
+}
+
+/**
+ * Formatea en Markdown un reporte de auditoría, una evaluación de compuerta CI
+ * de resiliencia de red o una simulación determinista de `simularBackoffJitters`.
+ *
+ * @param {ReturnType<typeof evaluarCompuertaResilienciaRed> | ReturnType<typeof auditarCodigoResilienciaRed> | ReturnType<typeof auditarDirectorioResilienciaRed> | ReturnType<typeof simularBackoffJitters>} entrada
+ * @returns {string}
+ */
+export function formatearReporteResilienciaRedMarkdown(entrada) {
+  if (!esObjetoPlano(entrada)) {
+    throw new TypeError(
+      'Se requiere un reporte, evaluación o simulación de resiliencia de red válida para formatear Markdown.'
+    );
+  }
+
+  if (Array.isArray(entrada.comparativa) && esObjetoPlano(entrada.resultadosPorEstrategia)) {
+    return construirTablaSimulacionBackoffMarkdown(
+      entrada,
+      '## Simulación Determinista de Backoff y Jitter'
+    ).join('\n');
+  }
+
+  const esEvaluacion = Object.hasOwn(entrada, 'aprobada') && esObjetoPlano(entrada.reporte);
+  const reporte = esEvaluacion ? entrada.reporte : entrada;
+  if (!esObjetoPlano(reporte) || !esObjetoPlano(reporte.resumenHallazgos)) {
+    throw new TypeError('El objeto recibido no corresponde a un reporte válido de resiliencia de red.');
+  }
+
+  const estado = esEvaluacion
+    ? entrada.aprobada
+      ? 'APROBADA'
+      : 'RECHAZADA'
+    : reporte.resumenHallazgos.criticas === 0 && reporte.resumenHallazgos.altas === 0
+      ? 'SALUDABLE'
+      : 'CON HALLAZGOS';
+
+  const lineas = [
+    `## Auditoría de Resiliencia de Red (Timeouts, Backoff Jitter & Circuit-Breaker) — **${estado}**`,
+    '',
+  ];
+
+  if (typeof reporte.directorio === 'string') {
+    lineas.push(
+      `- **Directorio:** \`${reporte.directorio}\` (${reporte.totalArchivos} archivos auditados · ${reporte.archivosOmitidos} omitidos · ${reporte.archivosConHallazgos} con hallazgos)`
+    );
+  } else if (typeof reporte.archivo === 'string') {
+    lineas.push(
+      `- **Archivo:** \`${reporte.archivo}\` (${reporte.totalClientesDetectados ?? 0} clientes/políticas detectadas)`
+    );
+  } else {
+    lineas.push(`- **Alcance:** Código/política en memoria (${reporte.totalClientesDetectados ?? 0} clientes detectados)`);
+  }
+
+  const cats = reporte.conteoPorCategoria ?? {};
+  lineas.push(
+    `- **Puntaje de Resiliencia de Red:** ${reporte.puntajeResilienciaRed}/100 (${reporte.clasificacion})`,
+    `- **Hallazgos:** ${reporte.resumenHallazgos.total} (${reporte.resumenHallazgos.criticas} críticas · ${reporte.resumenHallazgos.altas} altas · ${reporte.resumenHallazgos.medias} medias · ${reporte.resumenHallazgos.bajas} bajas)`,
+    `- **Por Categoría:** ${cats.timeout ?? 0} timeout · ${cats.reintentos ?? 0} reintentos · ${cats.backoff ?? 0} backoff/jitter · ${cats.idempotencia ?? 0} idempotencia · ${cats['circuit-breaker'] ?? 0} circuit-breaker · ${cats.fallback ?? 0} fallback`
+  );
+
+  if (esEvaluacion && Array.isArray(entrada.violaciones) && entrada.violaciones.length > 0) {
+    lineas.push('', '### Violaciones de Compuerta', '');
+    for (const v of entrada.violaciones) {
+      lineas.push(`- ${v}`);
+    }
+  }
+
+  if (Array.isArray(reporte.archivos)) {
+    const conHallazgos = reporte.archivos.filter((a) => a.resumenHallazgos.total > 0);
+    if (conHallazgos.length > 0) {
+      lineas.push(
+        '',
+        '### Resumen por Archivo',
+        '',
+        '| Archivo | Puntaje | Clientes | Total | Críticas | Altas | Medias | Bajas |',
+        '|---|---:|---:|---:|---:|---:|---:|---:|'
+      );
+      for (const a of conHallazgos.slice(0, 20)) {
+        lineas.push(
+          `| \`${a.archivo.replaceAll('|', '\\|')}\` | ${a.puntajeResilienciaRed}/100 | ${a.totalClientesDetectados} | ${a.resumenHallazgos.total} | ${a.resumenHallazgos.criticas} | ${a.resumenHallazgos.altas} | ${a.resumenHallazgos.medias} | ${a.resumenHallazgos.bajas} |`
+        );
+      }
+    }
+  }
+
+  if (Array.isArray(reporte.hallazgos) && reporte.hallazgos.length > 0) {
+    lineas.push(
+      '',
+      '### Hallazgos Detectados',
+      '',
+      '| Ubicación | Categoría | Regla | Severidad | Cliente | Detalle |',
+      '|---|---|---|---|---|---|'
+    );
+    for (const h of reporte.hallazgos.slice(0, 30)) {
+      const ubicacion = `${h.archivo ?? 'entrada'}:${h.linea}:${h.columna}`;
+      const cliente = (h.cliente ?? '—').replaceAll('|', '\\|');
+      const detalle = h.detalle.replaceAll('|', '\\|');
+      lineas.push(
+        `| \`${ubicacion}\` | ${h.categoria} | \`${h.regla}\` | ${h.severidad.toUpperCase()} | \`${cliente}\` | ${detalle} |`
+      );
+    }
+    if (reporte.hallazgos.length > 30) {
+      lineas.push('', `_Se muestran los primeros 30 de ${reporte.hallazgos.length} hallazgos totales._`);
+    }
+  }
+
+  if (esObjetoPlano(entrada.simulacionBackoff) && Array.isArray(entrada.simulacionBackoff.comparativa)) {
+    lineas.push('', ...construirTablaSimulacionBackoffMarkdown(entrada.simulacionBackoff));
+  }
+
+  return lineas.join('\n');
+}

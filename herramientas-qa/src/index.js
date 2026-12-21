@@ -137,3 +137,15 @@ export {
   priorizarDesdeArchivos,
   formatearReporteRegresionMarkdown,
 } from './priorizador-regresion.js';
+
+export {
+  REGLAS_RESILIENCIA_RED,
+  ESTRATEGIAS_BACKOFF_JITTER,
+  auditarPoliticaResilienciaRed,
+  auditarCodigoResilienciaRed,
+  auditarArchivoResilienciaRed,
+  auditarDirectorioResilienciaRed,
+  simularBackoffJitters,
+  evaluarCompuertaResilienciaRed,
+  formatearReporteResilienciaRedMarkdown,
+} from './auditor-resiliencia-red.js';
