@@ -1,12 +1,18 @@
+import { readdirSync, readFileSync, statSync } from 'node:fs';
+import { basename, extname, join, relative, resolve } from 'node:path';
+import { calcularPercentil } from './analizador-estabilidad.js';
+import { crearGeneradorDeterminista } from './generador-datos.js';
+
 /**
- * Auditor de Resiliencia de Red, Timeouts, Backoff Jitter y Circuit-Breaker (14.º Pilar QA)
+ * Auditor de Resiliencia de Red, Timeouts, Backoff Jitter y Circuit-Breaker (15.º Pilar QA)
  *
  * Módulo puro sin dependencias externas para auditar clientes HTTP (`fetch`, `axios`,
  * `http.request`, `https.request`, `got`, `ky`) y políticas JSON/JS de resiliencia,
  * detectar ausencia o exceso de timeouts / `AbortController`, bucles o políticas de
  * reintentos infinitos o desbordados, backoff fijo sin jitter (*thundering herd*),
  * reintentos inseguros sobre métodos no idempotentes (`POST`/`PATCH`) sin
- * `Idempotency-Key`, y ausencia de *circuit breaker* o *fallback*.
+ * `Idempotency-Key`, y ausencia de *circuit breaker* o *fallback*, además de simular
+ * distribución determinista de backoff + jitter y evaluar compuerta CI.
  */
 
 export const REGLAS_RESILIENCIA_RED = Object.freeze({
@@ -260,6 +266,18 @@ const PRIORIDAD_REGLAS = Object.freeze([
 ]);
 
 const INDICE_PRIORIDAD_REGLA = new Map(PRIORIDAD_REGLAS.map((id, idx) => [id, idx]));
+
+export const ESTRATEGIAS_BACKOFF_JITTER = Object.freeze([
+  'fixed',
+  'exponential',
+  'full-jitter',
+  'equal-jitter',
+  'decorrelated-jitter',
+]);
+
+function redondear2(numero) {
+  return Math.round(numero * 100) / 100;
+}
 
 function esObjetoPlano(valor) {
   return valor !== null && typeof valor === 'object' && !Array.isArray(valor);
@@ -1805,10 +1823,77 @@ function evaluarFallbackPolitica(nodo, { archivo, cliente, candidatos }) {
   }
 }
 
-function finalizarReporteResiliencia(hallazgosBrutos, { archivo, totalClientesDetectados, reglasDesactivadas }) {
+function extraerSupresionesPorLinea(codigo) {
+  const lineas = codigo.split(/\r?\n/);
+  const supresionesLinea = new Map();
+  let supresionArchivo = null;
+
+  const regexArchivo = /(?:resiliencia-ignore-file|qa-ignore-file\s*:\s*resiliencia-red)(?:\s*:\s*([a-z0-9_,-]+))?/i;
+  const regexLinea = /(?:resiliencia-ignore|qa-ignore\s*:\s*resiliencia-red)(?:\s*:\s*([a-z0-9_,-]+))?/i;
+
+  for (let i = 0; i < lineas.length; i += 1) {
+    const linea = lineas[i];
+    const matchFile = regexArchivo.exec(linea);
+    if (matchFile) {
+      if (!matchFile[1]) {
+        supresionArchivo = 'todas';
+      } else if (supresionArchivo !== 'todas') {
+        supresionArchivo ??= new Set();
+        for (const r of matchFile[1].split(',').map((s) => s.trim()).filter(Boolean)) {
+          supresionArchivo.add(r);
+        }
+      }
+      continue;
+    }
+
+    const match = regexLinea.exec(linea);
+    if (!match) continue;
+
+    const reglas = match[1]
+      ? new Set(
+          match[1]
+            .split(',')
+            .map((r) => r.trim())
+            .filter(Boolean)
+        )
+      : 'todas';
+
+    const lineaActual = i + 1;
+    const soloComentario = /^\s*(?:\/\/|\/\*|\*)/.test(linea);
+    const destino = soloComentario && i + 1 < lineas.length ? lineaActual + 1 : lineaActual;
+
+    const previo = supresionesLinea.get(destino);
+    if (previo === 'todas' || reglas === 'todas') {
+      supresionesLinea.set(destino, 'todas');
+    } else if (previo instanceof Set) {
+      for (const r of reglas) previo.add(r);
+    } else {
+      supresionesLinea.set(destino, reglas);
+    }
+  }
+
+  return { supresionesLinea, supresionArchivo };
+}
+
+function estaSuprimido(supresiones, linea, reglaId) {
+  if (!supresiones) return false;
+  const { supresionesLinea, supresionArchivo } = supresiones;
+  if (supresionArchivo === 'todas') return true;
+  if (supresionArchivo instanceof Set && supresionArchivo.has(reglaId)) return true;
+
+  const entrada = supresionesLinea.get(linea);
+  if (!entrada) return false;
+  if (entrada === 'todas') return true;
+  return entrada.has(reglaId);
+}
+
+function finalizarReporteResiliencia(
+  hallazgosBrutos,
+  { archivo, totalClientesDetectados, reglasDesactivadas, supresiones = null }
+) {
   const desactivadas = new Set(reglasDesactivadas);
   const hallazgos = hallazgosBrutos
-    .filter((h) => !desactivadas.has(h.regla))
+    .filter((h) => !desactivadas.has(h.regla) && !estaSuprimido(supresiones, h.linea, h.regla))
     .sort(
       (a, b) =>
         a.linea - b.linea ||
@@ -1988,6 +2073,7 @@ export function auditarCodigoResilienciaRed(codigo, opciones = {}) {
     maxTimeoutMs = 30_000,
     maxReintentos = 5,
     reglasDesactivadas = [],
+    respetarSupresiones = true,
   } = opciones;
 
   if (typeof maxTimeoutMs !== 'number' || !Number.isFinite(maxTimeoutMs) || maxTimeoutMs <= 0) {
@@ -2025,6 +2111,7 @@ export function auditarCodigoResilienciaRed(codigo, opciones = {}) {
     }
   }
 
+  const supresiones = respetarSupresiones ? extraerSupresionesPorLinea(codigo) : null;
   const tokens = tokenizarCodigoFuente(codigo);
   const objetosLocales = construirMapaObjetosLocales(tokens);
   const contextoAbort = construirMapaAbortSignals(tokens);
@@ -2627,6 +2714,15 @@ export function auditarCodigoResilienciaRed(codigo, opciones = {}) {
     const coincidencias = claves.filter((k) => CLAVES_INDICADOR_RED.has(k));
     if (coincidencias.length < 2) continue;
 
+    // Excluir diccionarios de contadores inicializados en 0 (ej. conteoPorCategoria)
+    const todosCeros = [...objInfo.props.values()].every(
+      (p) => evaluarNumeroEstatico(tokens, p.valorInicio, p.valorFin) === 0
+    );
+    const tieneClavePoliticaFuerte = claves.some((k) =>
+      ['url', 'baseurl', 'endpoint', 'retries', 'maxretries', 'timeoutms', 'jitter', 'circuitbreaker'].includes(k)
+    );
+    if (todosCeros && !tieneClavePoliticaFuerte) continue;
+
     totalClientesDetectados += 1;
     const primeraProp = objInfo.props.values().next().value;
     const timeoutRes = inspeccionarTimeoutEnPropiedades(objInfo.props, contextoAbort, tokens);
@@ -2780,5 +2876,639 @@ export function auditarCodigoResilienciaRed(codigo, opciones = {}) {
     archivo,
     totalClientesDetectados,
     reglasDesactivadas,
+    supresiones,
   });
+}
+
+function calcularDesviacionEstandar(valores, promedio) {
+  if (valores.length <= 1) return 0;
+  let sumaSq = 0;
+  for (const v of valores) {
+    const diff = v - promedio;
+    sumaSq += diff * diff;
+  }
+  return redondear2(Math.sqrt(sumaSq / valores.length));
+}
+
+function calcularIndiceColisionVentana(valores, techoMs) {
+  if (valores.length <= 1) return 0;
+  const anchoVentana = Math.max(2, Math.round(techoMs * 0.05));
+  const conteos = new Map();
+  let maxBucket = 0;
+  for (const v of valores) {
+    const bucket = Math.floor(v / anchoVentana);
+    const nuevo = (conteos.get(bucket) ?? 0) + 1;
+    conteos.set(bucket, nuevo);
+    if (nuevo > maxBucket) maxBucket = nuevo;
+  }
+  return redondear2((maxBucket / valores.length) * 100);
+}
+
+/**
+ * Simula de forma determinista el comportamiento y dispersión estadística de las
+ * estrategias de backoff y jitter ante fallos concurrentes (thundering herd).
+ *
+ * @param {object} [opciones]
+ * @param {number} [opciones.intentos=5]
+ * @param {number} [opciones.baseMs=100]
+ * @param {number} [opciones.maxMs=10000]
+ * @param {number} [opciones.factor=2]
+ * @param {number} [opciones.clientesConcurrentes=50]
+ * @param {string[]} [opciones.estrategias=ESTRATEGIAS_BACKOFF_JITTER]
+ * @param {string | number} [opciones.semilla='qa-resiliencia-red']
+ */
+export function simularBackoffJitters(opciones = {}) {
+  const {
+    intentos = 5,
+    baseMs = 100,
+    maxMs = 10_000,
+    factor = 2,
+    clientesConcurrentes = 50,
+    estrategias = [...ESTRATEGIAS_BACKOFF_JITTER],
+    semilla = 'qa-resiliencia-red',
+  } = opciones;
+
+  if (!Number.isInteger(intentos) || intentos < 1 || intentos > 30) {
+    throw new RangeError(`intentos debe ser un entero entre 1 y 30 (recibido: ${intentos}).`);
+  }
+  if (typeof baseMs !== 'number' || !Number.isFinite(baseMs) || baseMs <= 0) {
+    throw new RangeError(`baseMs debe ser un número finito > 0 (recibido: ${baseMs}).`);
+  }
+  if (typeof maxMs !== 'number' || !Number.isFinite(maxMs) || maxMs < baseMs) {
+    throw new RangeError(`maxMs debe ser un número finito >= baseMs (${baseMs}, recibido: ${maxMs}).`);
+  }
+  if (typeof factor !== 'number' || !Number.isFinite(factor) || factor < 1) {
+    throw new RangeError(`factor debe ser un número finito >= 1 (recibido: ${factor}).`);
+  }
+  if (!Number.isInteger(clientesConcurrentes) || clientesConcurrentes < 1 || clientesConcurrentes > 500) {
+    throw new RangeError(`clientesConcurrentes debe ser un entero entre 1 y 500 (recibido: ${clientesConcurrentes}).`);
+  }
+  if (!Array.isArray(estrategias) || estrategias.length === 0) {
+    throw new TypeError('estrategias debe ser un arreglo no vacío de estrategias de backoff.');
+  }
+
+  const estrategiasValidas = new Set(ESTRATEGIAS_BACKOFF_JITTER);
+  const listaEstrategias = [];
+  for (const est of estrategias) {
+    if (typeof est !== 'string' || !estrategiasValidas.has(est)) {
+      throw new RangeError(
+        `Estrategia de backoff desconocida "${String(est)}". Permitidas: ${ESTRATEGIAS_BACKOFF_JITTER.join(', ')}.`
+      );
+    }
+    if (!listaEstrategias.includes(est)) listaEstrategias.push(est);
+  }
+
+  const resultadosPorEstrategia = {};
+  const comparativa = [];
+
+  for (const estrategia of listaEstrategias) {
+    const rng = crearGeneradorDeterminista(`${String(semilla)}::${estrategia}`);
+    const matrizClientes = [];
+    const totalesPorCliente = [];
+
+    for (let c = 0; c < clientesConcurrentes; c += 1) {
+      const secuencia = [];
+      let prevDelay = baseMs;
+      let totalCliente = 0;
+
+      for (let i = 0; i < intentos; i += 1) {
+        const techoMs = Math.min(maxMs, baseMs * factor ** i);
+        let delay;
+        if (estrategia === 'fixed') {
+          delay = Math.min(maxMs, baseMs);
+        } else if (estrategia === 'exponential') {
+          delay = techoMs;
+        } else if (estrategia === 'full-jitter') {
+          delay = rng.siguienteFloat() * techoMs;
+        } else if (estrategia === 'equal-jitter') {
+          const mitad = techoMs / 2;
+          delay = mitad + rng.siguienteFloat() * mitad;
+        } else {
+          // decorrelated-jitter
+          const rangoMax = Math.max(baseMs, prevDelay * 3);
+          delay = Math.min(maxMs, baseMs + rng.siguienteFloat() * (rangoMax - baseMs));
+          prevDelay = delay;
+        }
+        const redondeado = redondear2(delay);
+        secuencia.push(redondeado);
+        totalCliente += redondeado;
+      }
+
+      matrizClientes.push(secuencia);
+      totalesPorCliente.push(redondear2(totalCliente));
+    }
+
+    const porIntento = [];
+    let sumaColision = 0;
+    let colisionMaximaPorc = 0;
+
+    for (let i = 0; i < intentos; i += 1) {
+      const techoMs = redondear2(Math.min(maxMs, baseMs * factor ** i));
+      const muestras = matrizClientes.map((seq) => seq[i]);
+      const suma = muestras.reduce((acc, v) => acc + v, 0);
+      const promedioMs = redondear2(suma / muestras.length);
+      const minMs = redondear2(Math.min(...muestras));
+      const maxMuestra = redondear2(Math.max(...muestras));
+      const p50Ms = calcularPercentil(muestras, 50);
+      const p95Ms = calcularPercentil(muestras, 95);
+      const desviacionEstandarMs = calcularDesviacionEstandar(muestras, promedioMs);
+      const dispersionPorc = techoMs > 0 ? redondear2(((maxMuestra - minMs) / techoMs) * 100) : 0;
+      const colisionVentanaPorc = calcularIndiceColisionVentana(muestras, techoMs);
+
+      sumaColision += colisionVentanaPorc;
+      if (colisionVentanaPorc > colisionMaximaPorc) colisionMaximaPorc = colisionVentanaPorc;
+
+      porIntento.push({
+        intento: i + 1,
+        techoMs,
+        minMs,
+        p50Ms,
+        p95Ms,
+        maxMs: maxMuestra,
+        promedioMs,
+        desviacionEstandarMs,
+        dispersionPorc,
+        colisionVentanaPorc,
+      });
+    }
+
+    const colisionPromedioPorc = redondear2(sumaColision / intentos);
+    const tiempoTotalPromedioMs = redondear2(
+      totalesPorCliente.reduce((acc, v) => acc + v, 0) / totalesPorCliente.length
+    );
+    const tiempoTotalP95Ms = calcularPercentil(totalesPorCliente, 95);
+    const usaJitter = estrategia !== 'fixed' && estrategia !== 'exponential';
+    const riesgoThunderingHerd = !usaJitter || colisionPromedioPorc >= 75
+      ? 'CRITICO'
+      : colisionPromedioPorc >= 30
+        ? 'MODERADO'
+        : 'BAJO';
+
+    const resumenEstrategia = {
+      estrategia,
+      usaJitter,
+      muestraPrimerClienteMs: matrizClientes[0],
+      porIntento,
+      colisionMaximaPorc: redondear2(colisionMaximaPorc),
+      colisionPromedioPorc,
+      tiempoTotalPromedioMs,
+      tiempoTotalP95Ms,
+      riesgoThunderingHerd,
+    };
+
+    resultadosPorEstrategia[estrategia] = resumenEstrategia;
+    comparativa.push({
+      estrategia,
+      usaJitter,
+      colisionPromedioPorc,
+      colisionMaximaPorc: resumenEstrategia.colisionMaximaPorc,
+      tiempoTotalPromedioMs,
+      tiempoTotalP95Ms,
+      riesgoThunderingHerd,
+    });
+  }
+
+  const candidatasJitter = comparativa.filter((c) => c.usaJitter);
+  const poolRanking = candidatasJitter.length > 0 ? candidatasJitter : comparativa;
+  const mejor = [...poolRanking].sort(
+    (a, b) => a.colisionPromedioPorc - b.colisionPromedioPorc || a.tiempoTotalPromedioMs - b.tiempoTotalPromedioMs
+  )[0];
+
+  return {
+    semilla: String(semilla),
+    parametros: {
+      intentos,
+      baseMs,
+      maxMs,
+      factor,
+      clientesConcurrentes,
+      estrategias: listaEstrategias,
+    },
+    mejorEstrategiaRecomendada: mejor.estrategia,
+    comparativa,
+    resultadosPorEstrategia,
+  };
+}
+
+const DIRECTORIOS_IGNORADOS_RESILIENCIA = new Set([
+  'node_modules',
+  '.git',
+  '.hg',
+  '.svn',
+  'dist',
+  'build',
+  'coverage',
+  '.next',
+  '.nuxt',
+  '.turbo',
+  '.cache',
+]);
+
+const ARCHIVOS_IGNORADOS_RESILIENCIA = new Set([
+  'package-lock.json',
+  'pnpm-lock.yaml',
+  'yarn.lock',
+]);
+
+const EXTENSIONES_RESILIENCIA_DEFECTO = Object.freeze([
+  '.js',
+  '.mjs',
+  '.cjs',
+  '.ts',
+  '.mts',
+  '.cts',
+  '.jsx',
+  '.tsx',
+  '.json',
+]);
+
+function normalizarRutaPosix(ruta) {
+  return String(ruta).replace(/\\/g, '/');
+}
+
+function esBufferBinario(buffer) {
+  const limite = Math.min(buffer.length, 4096);
+  for (let i = 0; i < limite; i += 1) {
+    if (buffer[i] === 0) return true;
+  }
+  return false;
+}
+
+function compilarPatronesIgnorados(patrones = []) {
+  if (!Array.isArray(patrones)) {
+    throw new TypeError('patronesIgnorados debe ser un arreglo de RegExp o cadenas.');
+  }
+  return patrones.map((p) => {
+    if (p instanceof RegExp) return new RegExp(p.source, p.flags.replace(/g/g, ''));
+    if (typeof p === 'string' && p.length > 0) return new RegExp(p);
+    throw new TypeError('Cada elemento de patronesIgnorados debe ser RegExp o string no vacío.');
+  });
+}
+
+/**
+ * Audita un archivo individual JS/TS/JSON de código fuente o políticas de resiliencia de red.
+ *
+ * @param {string} rutaArchivo
+ * @param {object} [opciones]
+ */
+export function auditarArchivoResilienciaRed(rutaArchivo, opciones = {}) {
+  if (typeof rutaArchivo !== 'string' || rutaArchivo.trim() === '') {
+    throw new TypeError('Se requiere una ruta de archivo válida para auditar resiliencia de red.');
+  }
+
+  const rutaAbs = resolve(rutaArchivo);
+  const info = statSync(rutaAbs);
+  if (!info.isFile()) {
+    throw new RangeError(`La ruta especificada no es un archivo regular: "${rutaArchivo}".`);
+  }
+
+  const nombreArchivo = opciones.archivo ?? normalizarRutaPosix(rutaArchivo);
+  const buffer = readFileSync(rutaAbs);
+  if (esBufferBinario(buffer)) {
+    return {
+      archivo: nombreArchivo,
+      omitidoPorBinario: true,
+      totalClientesDetectados: 0,
+      puntajeResilienciaRed: 100,
+      clasificacion: 'EXCELENTE',
+      resiliente: true,
+      resumenHallazgos: { total: 0, criticas: 0, altas: 0, medias: 0, bajas: 0 },
+      conteoPorCategoria: {
+        timeout: 0,
+        reintentos: 0,
+        backoff: 0,
+        idempotencia: 0,
+        'circuit-breaker': 0,
+        fallback: 0,
+      },
+      conteoPorRegla: {},
+      hallazgos: [],
+    };
+  }
+
+  return auditarCodigoResilienciaRed(buffer.toString('utf8'), {
+    ...opciones,
+    archivo: nombreArchivo,
+  });
+}
+
+/**
+ * Audita recursivamente un directorio buscando anti-patrones de resiliencia de red
+ * en clientes HTTP y políticas JSON, omitiendo node_modules, binarios y rutas ignoradas.
+ *
+ * @param {string} rutaDirectorio
+ * @param {object} [opciones]
+ */
+export function auditarDirectorioResilienciaRed(rutaDirectorio, opciones = {}) {
+  if (typeof rutaDirectorio !== 'string' || rutaDirectorio.trim() === '') {
+    throw new TypeError('Se requiere una ruta de directorio válida para auditar resiliencia de red.');
+  }
+
+  const {
+    directoriosIgnorados = [],
+    archivosIgnorados = [],
+    patronesIgnorados = [],
+    extensionesIncluidas = EXTENSIONES_RESILIENCIA_DEFECTO,
+    tamanoMaxBytes = 1_048_576,
+    ...opcionesAuditoria
+  } = opciones;
+
+  if (!Array.isArray(directoriosIgnorados) || !Array.isArray(archivosIgnorados)) {
+    throw new TypeError('directoriosIgnorados y archivosIgnorados deben ser arreglos de cadenas.');
+  }
+  if (typeof tamanoMaxBytes !== 'number' || !Number.isFinite(tamanoMaxBytes) || tamanoMaxBytes <= 0) {
+    throw new RangeError(`tamanoMaxBytes debe ser un número positivo (recibido: ${tamanoMaxBytes}).`);
+  }
+
+  const regexesIgnorados = compilarPatronesIgnorados(patronesIgnorados);
+  const dirsIgnorados = new Set([...DIRECTORIOS_IGNORADOS_RESILIENCIA, ...directoriosIgnorados]);
+  const filesIgnorados = new Set([...ARCHIVOS_IGNORADOS_RESILIENCIA, ...archivosIgnorados]);
+  const extsPermitidas = Array.isArray(extensionesIncluidas)
+    ? new Set(
+        extensionesIncluidas.map((e) => (e.startsWith('.') ? e.toLowerCase() : `.${e.toLowerCase()}`))
+      )
+    : null;
+
+  const raizAbsoluta = resolve(rutaDirectorio);
+  const infoRaiz = statSync(raizAbsoluta);
+  if (!infoRaiz.isDirectory()) {
+    throw new RangeError(`La ruta especificada no es un directorio: "${rutaDirectorio}".`);
+  }
+
+  const reportes = [];
+  let archivosOmitidos = 0;
+
+  function explorar(dirActual) {
+    const entradas = readdirSync(dirActual, { withFileTypes: true }).sort((a, b) =>
+      a.name.localeCompare(b.name)
+    );
+
+    for (const entrada of entradas) {
+      const rutaAbs = join(dirActual, entrada.name);
+      if (entrada.isDirectory()) {
+        if (dirsIgnorados.has(entrada.name)) {
+          archivosOmitidos += 1;
+          continue;
+        }
+        explorar(rutaAbs);
+        continue;
+      }
+
+      if (!entrada.isFile()) continue;
+
+      const relPosix = normalizarRutaPosix(relative(raizAbsoluta, rutaAbs));
+      const nombre = basename(entrada.name);
+      const ext = extname(nombre).toLowerCase();
+
+      if (
+        filesIgnorados.has(nombre) ||
+        filesIgnorados.has(relPosix) ||
+        (extsPermitidas !== null && !extsPermitidas.has(ext)) ||
+        regexesIgnorados.some((re) => re.test(relPosix))
+      ) {
+        archivosOmitidos += 1;
+        continue;
+      }
+
+      const st = statSync(rutaAbs);
+      if (st.size > tamanoMaxBytes) {
+        archivosOmitidos += 1;
+        continue;
+      }
+
+      const rep = auditarArchivoResilienciaRed(rutaAbs, {
+        ...opcionesAuditoria,
+        archivo: relPosix,
+      });
+      if (rep.omitidoPorBinario) {
+        archivosOmitidos += 1;
+        continue;
+      }
+      reportes.push(rep);
+    }
+  }
+
+  explorar(raizAbsoluta);
+
+  const hallazgos = [];
+  const conteoPorRegla = {};
+  const conteoPorCategoria = {
+    timeout: 0,
+    reintentos: 0,
+    backoff: 0,
+    idempotencia: 0,
+    'circuit-breaker': 0,
+    fallback: 0,
+  };
+  let criticas = 0;
+  let altas = 0;
+  let medias = 0;
+  let bajas = 0;
+  let penalizacionTotal = 0;
+  let archivosConHallazgos = 0;
+  let totalClientesDetectados = 0;
+
+  for (const rep of reportes) {
+    totalClientesDetectados += rep.totalClientesDetectados;
+    if (rep.resumenHallazgos.total > 0) archivosConHallazgos += 1;
+    criticas += rep.resumenHallazgos.criticas;
+    altas += rep.resumenHallazgos.altas;
+    medias += rep.resumenHallazgos.medias;
+    bajas += rep.resumenHallazgos.bajas;
+
+    for (const [cat, val] of Object.entries(rep.conteoPorCategoria)) {
+      conteoPorCategoria[cat] = (conteoPorCategoria[cat] ?? 0) + val;
+    }
+    for (const [regla, val] of Object.entries(rep.conteoPorRegla)) {
+      conteoPorRegla[regla] = (conteoPorRegla[regla] ?? 0) + val;
+    }
+    for (const h of rep.hallazgos) {
+      penalizacionTotal += h.penalizacion;
+      hallazgos.push(h);
+    }
+  }
+
+  const puntajeResilienciaRed = Math.max(0, Math.min(100, 100 - penalizacionTotal));
+
+  return {
+    directorio: normalizarRutaPosix(rutaDirectorio),
+    totalArchivos: reportes.length,
+    archivosOmitidos,
+    archivosConHallazgos,
+    totalClientesDetectados,
+    puntajeResilienciaRed,
+    clasificacion: clasificarPuntajeResiliencia(puntajeResilienciaRed),
+    resiliente: criticas === 0 && altas === 0,
+    resumenHallazgos: {
+      total: hallazgos.length,
+      criticas,
+      altas,
+      medias,
+      bajas,
+    },
+    conteoPorCategoria,
+    conteoPorRegla,
+    hallazgos,
+    archivos: reportes.map((r) => ({
+      archivo: r.archivo,
+      puntajeResilienciaRed: r.puntajeResilienciaRed,
+      totalClientesDetectados: r.totalClientesDetectados,
+      resumenHallazgos: r.resumenHallazgos,
+    })),
+  };
+}
+
+/**
+ * Evalúa la compuerta bloqueante CI de resiliencia de red sobre código JS/TS,
+ * política JSON/objeto, ruta de archivo/directorio o reporte ya auditado.
+ *
+ * @param {string | object | Array<object>} entrada
+ * @param {object} [opciones]
+ */
+export function evaluarCompuertaResilienciaRed(entrada, opciones = {}) {
+  const {
+    minPuntaje = 80,
+    maxCriticas = 0,
+    maxAltas = 0,
+    maxMedias = Infinity,
+    maxBajas = Infinity,
+    maxTotal = Infinity,
+    maxSinTimeout = Infinity,
+    maxReintentosInfinitos = Infinity,
+    maxBackoffSinJitter = Infinity,
+    maxNoIdempotentes = Infinity,
+    maxSinCircuitBreaker = Infinity,
+    maxSinFallback = Infinity,
+    ...opcionesAuditoria
+  } = opciones;
+
+  if (typeof minPuntaje !== 'number' || !Number.isFinite(minPuntaje) || minPuntaje < 0 || minPuntaje > 100) {
+    throw new RangeError(`minPuntaje debe estar entre 0 y 100 (recibido: ${minPuntaje}).`);
+  }
+
+  for (const [nombre, valor] of [
+    ['maxCriticas', maxCriticas],
+    ['maxAltas', maxAltas],
+    ['maxMedias', maxMedias],
+    ['maxBajas', maxBajas],
+    ['maxTotal', maxTotal],
+    ['maxSinTimeout', maxSinTimeout],
+    ['maxReintentosInfinitos', maxReintentosInfinitos],
+    ['maxBackoffSinJitter', maxBackoffSinJitter],
+    ['maxNoIdempotentes', maxNoIdempotentes],
+    ['maxSinCircuitBreaker', maxSinCircuitBreaker],
+    ['maxSinFallback', maxSinFallback],
+  ]) {
+    if (typeof valor !== 'number' || Number.isNaN(valor) || valor < 0) {
+      throw new RangeError(`${nombre} debe ser un número >= 0 (recibido: ${valor}).`);
+    }
+  }
+
+  let reporte;
+  if (typeof entrada === 'string') {
+    reporte = auditarCodigoResilienciaRed(entrada, opcionesAuditoria);
+  } else if (Array.isArray(entrada)) {
+    reporte = auditarPoliticaResilienciaRed(entrada, opcionesAuditoria);
+  } else if (esObjetoPlano(entrada)) {
+    const esReporteYaAuditado =
+      typeof entrada.puntajeResilienciaRed === 'number' &&
+      esObjetoPlano(entrada.resumenHallazgos) &&
+      Array.isArray(entrada.hallazgos);
+
+    if (esReporteYaAuditado) {
+      reporte = entrada;
+    } else if (typeof entrada.directorio === 'string') {
+      reporte = auditarDirectorioResilienciaRed(entrada.directorio, opcionesAuditoria);
+    } else if (typeof entrada.archivo === 'string') {
+      reporte = auditarArchivoResilienciaRed(entrada.archivo, opcionesAuditoria);
+    } else if (typeof entrada.codigo === 'string') {
+      reporte = auditarCodigoResilienciaRed(entrada.codigo, opcionesAuditoria);
+    } else if (typeof entrada.texto === 'string') {
+      reporte = auditarCodigoResilienciaRed(entrada.texto, opcionesAuditoria);
+    } else if (esObjetoPlano(entrada.politica) || Array.isArray(entrada.politica)) {
+      reporte = auditarPoliticaResilienciaRed(entrada.politica, opcionesAuditoria);
+    } else if (esObjetoPlano(entrada.config) || Array.isArray(entrada.config)) {
+      reporte = auditarPoliticaResilienciaRed(entrada.config, opcionesAuditoria);
+    } else if (tieneIndicadoresRedEnObjeto(entrada)) {
+      reporte = auditarPoliticaResilienciaRed(entrada, opcionesAuditoria);
+    } else {
+      throw new TypeError(
+        'Objeto de entrada no reconocido para evaluarCompuertaResilienciaRed: se esperaba reporte auditado, política o { codigo | texto | archivo | directorio | politica }.'
+      );
+    }
+  } else {
+    throw new TypeError(
+      'Se requiere código, política JSON, reporte auditado o descriptor { codigo | archivo | directorio } para evaluarCompuertaResilienciaRed.'
+    );
+  }
+
+  const violaciones = [];
+
+  if (reporte.puntajeResilienciaRed < minPuntaje) {
+    violaciones.push(
+      `Puntaje de resiliencia de red (${reporte.puntajeResilienciaRed}/100) inferior al mínimo (${minPuntaje}/100).`
+    );
+  }
+  if (reporte.resumenHallazgos.criticas > maxCriticas) {
+    violaciones.push(
+      `Hallazgos críticos (${reporte.resumenHallazgos.criticas}) superan máximo permitido (${maxCriticas}).`
+    );
+  }
+  if (reporte.resumenHallazgos.altas > maxAltas) {
+    violaciones.push(
+      `Hallazgos altos (${reporte.resumenHallazgos.altas}) superan máximo permitido (${maxAltas}).`
+    );
+  }
+  if (reporte.resumenHallazgos.medias > maxMedias) {
+    violaciones.push(
+      `Hallazgos medios (${reporte.resumenHallazgos.medias}) superan máximo permitido (${maxMedias}).`
+    );
+  }
+  if (reporte.resumenHallazgos.bajas > maxBajas) {
+    violaciones.push(
+      `Hallazgos bajos (${reporte.resumenHallazgos.bajas}) superan máximo permitido (${maxBajas}).`
+    );
+  }
+  if (reporte.resumenHallazgos.total > maxTotal) {
+    violaciones.push(
+      `Total de hallazgos (${reporte.resumenHallazgos.total}) supera máximo permitido (${maxTotal}).`
+    );
+  }
+
+  const conteosRegla = reporte.conteoPorRegla ?? {};
+  const reglasCaps = [
+    ['cliente-sin-timeout', maxSinTimeout, 'Clientes sin timeout'],
+    ['reintentos-infinitos', maxReintentosInfinitos, 'Reintentos infinitos'],
+    ['backoff-sin-jitter', maxBackoffSinJitter, 'Backoffs sin jitter'],
+    ['reintento-no-idempotente', maxNoIdempotentes, 'Reintentos no idempotentes'],
+    ['circuit-breaker-ausente', maxSinCircuitBreaker, 'Ausencias de Circuit Breaker'],
+    ['fallback-ausente', maxSinFallback, 'Ausencias de fallback'],
+  ];
+
+  for (const [regla, tope, etiqueta] of reglasCaps) {
+    const actual = conteosRegla[regla] ?? 0;
+    if (actual > tope) {
+      violaciones.push(`${etiqueta} (${actual}) superan máximo permitido (${tope}).`);
+    }
+  }
+
+  return {
+    aprobada: violaciones.length === 0,
+    violaciones,
+    umbrales: {
+      minPuntaje,
+      maxCriticas,
+      maxAltas,
+      maxMedias,
+      maxBajas,
+      maxTotal,
+      maxSinTimeout,
+      maxReintentosInfinitos,
+      maxBackoffSinJitter,
+      maxNoIdempotentes,
+      maxSinCircuitBreaker,
+      maxSinFallback,
+    },
+    reporte,
+  };
 }
