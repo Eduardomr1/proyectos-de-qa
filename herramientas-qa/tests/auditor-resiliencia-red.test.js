@@ -1,11 +1,18 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import {
   REGLAS_RESILIENCIA_RED,
   ESTRATEGIAS_BACKOFF_JITTER,
   auditarPoliticaResilienciaRed,
   auditarCodigoResilienciaRed,
+  auditarArchivoResilienciaRed,
+  auditarDirectorioResilienciaRed,
   simularBackoffJitters,
+  evaluarCompuertaResilienciaRed,
+  formatearReporteResilienciaRedMarkdown,
 } from '../src/index.js';
 
 describe('auditor-resiliencia-red · Catálogo y Reglas Estáticas de Timeouts y Reintentos', () => {
@@ -295,5 +302,211 @@ describe('auditor-resiliencia-red · Simulador Determinista de Backoff y Jitter'
     assert.throws(() => simularBackoffJitters({ clientesConcurrentes: 0 }), RangeError);
     assert.throws(() => simularBackoffJitters({ estrategias: [] }), TypeError);
     assert.throws(() => simularBackoffJitters({ estrategias: ['aleatoria'] }), RangeError);
+  });
+});
+
+describe('auditor-resiliencia-red · Supresiones, Escaneo de Directorios, Compuerta CI y Markdown', () => {
+  it('respeta supresiones en línea, siguiente línea y archivo completo así como reglasDesactivadas', () => {
+    const conSupresiones = `
+      // resiliencia-ignore: cliente-sin-timeout,circuit-breaker-ausente
+      const resA = await fetch('https://api.test/a'); // resiliencia-ignore: fallback-ausente
+      const resB = await fetch('https://api.test/b'); // qa-ignore: resiliencia-red
+    `;
+    const repSuprimido = auditarCodigoResilienciaRed(conSupresiones);
+    assert.equal(repSuprimido.puntajeResilienciaRed, 100);
+    assert.equal(repSuprimido.resumenHallazgos.total, 0);
+
+    const repSinRespetar = auditarCodigoResilienciaRed(conSupresiones, { respetarSupresiones: false });
+    assert.ok(repSinRespetar.resumenHallazgos.total >= 4);
+
+    const archivoIgnorado = `
+      // resiliencia-ignore-file
+      while (true) {
+        await fetch('https://api.test/infinito');
+      }
+    `;
+    const repArchivoIgnorado = auditarCodigoResilienciaRed(archivoIgnorado);
+    assert.equal(repArchivoIgnorado.puntajeResilienciaRed, 100);
+    assert.equal(repArchivoIgnorado.hallazgos.length, 0);
+
+    const repDesactivada = auditarCodigoResilienciaRed("await fetch('https://api.test/solo');", {
+      reglasDesactivadas: ['cliente-sin-timeout', 'circuit-breaker-ausente', 'fallback-ausente'],
+    });
+    assert.equal(repDesactivada.puntajeResilienciaRed, 100);
+  });
+
+  it('audita archivos y directorios recursivos omitiendo node_modules, binarios, JSON no-red y patrones ignorados', () => {
+    const dirTemporal = mkdtempSync(join(tmpdir(), 'herramientas-qa-red-dir-'));
+    try {
+      const srcDir = join(dirTemporal, 'src');
+      const nodeModulesDir = join(dirTemporal, 'node_modules', 'dep');
+      const dirCustom = join(dirTemporal, 'fixtures-red');
+      mkdirSync(srcDir, { recursive: true });
+      mkdirSync(nodeModulesDir, { recursive: true });
+      mkdirSync(dirCustom, { recursive: true });
+
+      const archivoSano = join(srcDir, 'sano.js');
+      const archivoFragil = join(srcDir, 'fragil.js');
+      const archivoPolitica = join(srcDir, 'politica.json');
+      const archivoPkg = join(srcDir, 'package.json');
+      const archivoBinario = join(srcDir, 'binario.dat');
+      const archivoNodeModules = join(nodeModulesDir, 'cliente.js');
+      const archivoIgnorado = join(dirCustom, 'ignorado.js');
+
+      writeFileSync(
+        archivoSano,
+        `
+          const cb = new CircuitBreaker({ failureThreshold: 5, resetTimeoutMs: 10000 });
+          export async function leer(url) {
+            try {
+              return await cb.fire(() => fetch(url, { signal: AbortSignal.timeout(2500) }));
+            } catch {
+              return { vacio: true };
+            }
+          }
+        `,
+        'utf8'
+      );
+      writeFileSync(
+        archivoFragil,
+        `
+          export async function enviar(url) {
+            return await fetch(url);
+          }
+        `,
+        'utf8'
+      );
+      writeFileSync(
+        archivoPolitica,
+        JSON.stringify({
+          baseUrl: 'https://pagos.local',
+          timeoutMs: 3000,
+          retries: 3,
+          backoff: 'fixed',
+          circuitBreaker: { failureThreshold: 5, resetTimeoutMs: 8000 },
+          fallback: 'cached',
+        }),
+        'utf8'
+      );
+      writeFileSync(archivoPkg, JSON.stringify({ name: 'submodulo', version: '1.0.0' }), 'utf8');
+      writeFileSync(archivoBinario, Buffer.from([0x01, 0x02, 0x00, 0x04]));
+      writeFileSync(archivoNodeModules, "await fetch('https://externo.local/x');\n", 'utf8');
+      writeFileSync(archivoIgnorado, "while (true) { await fetch('https://externo.local/y'); }\n", 'utf8');
+
+      const repSano = auditarArchivoResilienciaRed(archivoSano);
+      assert.equal(repSano.puntajeResilienciaRed, 100);
+      assert.equal(repSano.resumenHallazgos.total, 0);
+
+      const repBin = auditarArchivoResilienciaRed(archivoBinario);
+      assert.equal(repBin.omitidoPorBinario, true);
+      assert.equal(repBin.puntajeResilienciaRed, 100);
+
+      assert.throws(() => auditarArchivoResilienciaRed(''), TypeError);
+      assert.throws(() => auditarArchivoResilienciaRed(srcDir), RangeError);
+      assert.throws(() => auditarDirectorioResilienciaRed(''), TypeError);
+      assert.throws(() => auditarDirectorioResilienciaRed(archivoSano), RangeError);
+
+      const repDir = auditarDirectorioResilienciaRed(dirTemporal, {
+        directoriosIgnorados: ['fixtures-red'],
+      });
+      assert.equal(repDir.totalArchivos, 4);
+      assert.equal(repDir.archivosConHallazgos, 2);
+      assert.ok(repDir.archivosOmitidos >= 3);
+      assert.equal(repDir.conteoPorRegla['cliente-sin-timeout'], 1);
+      assert.equal(repDir.conteoPorRegla['backoff-sin-jitter'], 1);
+      assert.equal(repDir.conteoPorRegla['circuit-breaker-ausente'], 1);
+      assert.equal(repDir.conteoPorRegla['fallback-ausente'], 1);
+      assert.ok(repDir.puntajeResilienciaRed < 50);
+
+      const repFiltrado = auditarDirectorioResilienciaRed(dirTemporal, {
+        directoriosIgnorados: ['fixtures-red'],
+        patronesIgnorados: [/fragil\.js$/, /politica\.json$/],
+      });
+      assert.equal(repFiltrado.totalArchivos, 2);
+      assert.equal(repFiltrado.puntajeResilienciaRed, 100);
+    } finally {
+      rmSync(dirTemporal, { recursive: true, force: true });
+    }
+  });
+
+  it('evalúa la compuerta CI de resiliencia de red y genera reportes Markdown para auditorías y simulaciones', () => {
+    const dirTemporal = mkdtempSync(join(tmpdir(), 'herramientas-qa-red-gate-'));
+    try {
+      const rutaFragil = join(dirTemporal, 'cliente-riesgo.js');
+      writeFileSync(
+        rutaFragil,
+        `
+          async function publicar(payload) {
+            while (true) {
+              await fetch('https://api.local/orders', { method: 'POST', body: payload });
+              await sleep(1000);
+            }
+          }
+        `,
+        'utf8'
+      );
+
+      const rechazada = evaluarCompuertaResilienciaRed(
+        { directorio: dirTemporal },
+        {
+          minPuntaje: 85,
+          maxCriticas: 0,
+          maxAltas: 0,
+          maxSinTimeout: 0,
+          maxReintentosInfinitos: 0,
+          maxBackoffSinJitter: 0,
+          maxNoIdempotentes: 0,
+          maxSinCircuitBreaker: 0,
+          maxSinFallback: 0,
+        }
+      );
+      assert.equal(rechazada.aprobada, false);
+      assert.ok(rechazada.violaciones.length >= 8);
+
+      const sim = simularBackoffJitters({ semilla: 'md-2026', intentos: 4, clientesConcurrentes: 20 });
+      const mdRechazada = formatearReporteResilienciaRedMarkdown({ ...rechazada, simulacionBackoff: sim });
+      assert.match(mdRechazada, /Auditoría de Resiliencia de Red .* — \*\*RECHAZADA\*\*/);
+      assert.match(mdRechazada, /Violaciones de Compuerta/);
+      assert.match(mdRechazada, /Resumen por Archivo/);
+      assert.match(mdRechazada, /Hallazgos Detectados/);
+      assert.match(mdRechazada, /Simulación de Backoff y Jitter/);
+
+      const aprobada = evaluarCompuertaResilienciaRed({
+        baseUrl: 'https://api.local',
+        timeoutMs: 3000,
+        retries: 2,
+        backoff: 'exponential',
+        jitter: 'full',
+        circuitBreaker: { failureThreshold: 5, resetTimeoutMs: 10000 },
+        fallback: 'cached',
+      });
+      assert.equal(aprobada.aprobada, true);
+      assert.equal(aprobada.violaciones.length, 0);
+
+      const mdAprobada = formatearReporteResilienciaRedMarkdown(aprobada);
+      assert.match(mdAprobada, /APROBADA/);
+
+      const mdDirecto = formatearReporteResilienciaRedMarkdown(aprobada.reporte);
+      assert.match(mdDirecto, /SALUDABLE/);
+
+      const mdSim = formatearReporteResilienciaRedMarkdown(sim);
+      assert.match(mdSim, /## Simulación Determinista de Backoff y Jitter/);
+      assert.match(mdSim, /full-jitter/);
+
+      const tolerante = evaluarCompuertaResilienciaRed(
+        { archivo: rutaFragil },
+        { minPuntaje: 0, maxCriticas: 5, maxAltas: 5 }
+      );
+      assert.equal(tolerante.aprobada, true);
+
+      assert.throws(() => evaluarCompuertaResilienciaRed(42), TypeError);
+      assert.throws(() => evaluarCompuertaResilienciaRed({}), TypeError);
+      assert.throws(() => evaluarCompuertaResilienciaRed('ok', { minPuntaje: 110 }), RangeError);
+      assert.throws(() => evaluarCompuertaResilienciaRed('ok', { maxCriticas: -1 }), RangeError);
+      assert.throws(() => formatearReporteResilienciaRedMarkdown(null), TypeError);
+      assert.throws(() => formatearReporteResilienciaRedMarkdown({ invalido: true }), TypeError);
+    } finally {
+      rmSync(dirTemporal, { recursive: true, force: true });
+    }
   });
 });
