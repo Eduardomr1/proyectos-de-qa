@@ -41,6 +41,9 @@ import {
   priorizarDesdeArchivos,
   evaluarCompuertaRegresion,
   formatearReporteRegresionMarkdown,
+  simularBackoffJitters,
+  evaluarCompuertaResilienciaRed,
+  formatearReporteResilienciaRedMarkdown,
 } from './index.js';
 
 function extraerDefinicionModelo(datos) {
@@ -133,6 +136,9 @@ Comandos disponibles:
 
   priorizar-regresion --inventario <tests.json> [--cambios <diff.txt|cambios.json>] [--cambios-lista a.js,b.js] [--dependencias <deps.json>] [--presupuesto-ms N] [--estrategia eficiencia|riesgo|optimo] [--min-cobertura-riesgo N] [--min-cobertura-impacto N] [--max-criticas-diferidas N] [--markdown]
       Prioriza suites de regresion por riesgo (cambios, dependencias, criticidad, fallos y flakiness) dentro de un presupuesto de tiempo CI.
+
+  auditar-resiliencia-red (--archivo <ruta> | --dir <directorio> | --simular-backoff) [--max-timeout-ms N] [--max-reintentos N] [--min-puntaje N] [--max-criticas N] [--max-altas N] [--max-medias N] [--max-bajas N] [--max-total N] [--ignorar-reglas r1,r2] [--ignorar-dirs d1,d2] [--intentos N] [--base-ms N] [--max-ms N] [--clientes N] [--semilla S] [--markdown]
+      Audita resiliencia de red en clientes HTTP/politicas (timeouts, reintentos infinitos, backoff sin jitter, POST/PATCH no idempotentes, circuit-breaker/fallback) y/o simula backoff+jitter.
 `;
   process.stdout.write(texto);
 }
@@ -768,6 +774,103 @@ export function ejecutarCli(argv = process.argv.slice(2)) {
         process.stdout.write(`${formatearReporteRegresionMarkdown(evaluacion)}\n`);
       } else {
         process.stdout.write(`${JSON.stringify(evaluacion, null, 2)}\n`);
+      }
+      return evaluacion.aprobada ? 0 : 1;
+    }
+
+    case 'auditar-resiliencia-red': {
+      const rutaArchivo = leerOpcion(argv, '--archivo');
+      const rutaDir = leerOpcion(argv, '--dir');
+      const simularBackoff = argv.includes('--simular-backoff');
+
+      if (!rutaArchivo && !rutaDir && !simularBackoff) {
+        process.stderr.write(
+          'Error: se requiere especificar --archivo <ruta>, --dir <directorio> o --simular-backoff.\n'
+        );
+        return 1;
+      }
+      if (rutaArchivo && rutaDir) {
+        process.stderr.write('Error: especifique solo --archivo o --dir, no ambos simultaneamente.\n');
+        return 1;
+      }
+
+      const ignorarReglasRaw = leerOpcion(argv, '--ignorar-reglas');
+      const reglasDesactivadas = ignorarReglasRaw
+        ? ignorarReglasRaw
+            .split(',')
+            .map((r) => r.trim())
+            .filter(Boolean)
+        : [];
+
+      const ignorarDirsRaw = leerOpcion(argv, '--ignorar-dirs');
+      const directoriosIgnorados = ignorarDirsRaw
+        ? ignorarDirsRaw
+            .split(',')
+            .map((d) => d.trim())
+            .filter(Boolean)
+        : [];
+
+      let opciones;
+      let opcionesSim;
+      try {
+        opciones = {
+          minPuntaje: leerNumeroOpcion(argv, '--min-puntaje', 80),
+          maxCriticas: leerNumeroOpcion(argv, '--max-criticas', 0),
+          maxAltas: leerNumeroOpcion(argv, '--max-altas', 0),
+          maxMedias: leerNumeroOpcion(argv, '--max-medias', Infinity),
+          maxBajas: leerNumeroOpcion(argv, '--max-bajas', Infinity),
+          maxTotal: leerNumeroOpcion(argv, '--max-total', Infinity),
+          maxTimeoutMs: leerNumeroOpcion(argv, '--max-timeout-ms', 30_000),
+          maxReintentos: leerNumeroOpcion(argv, '--max-reintentos', 5),
+          reglasDesactivadas,
+          directoriosIgnorados,
+        };
+        opcionesSim = {
+          intentos: leerNumeroOpcion(argv, '--intentos', 5),
+          baseMs: leerNumeroOpcion(argv, '--base-ms', 100),
+          maxMs: leerNumeroOpcion(argv, '--max-ms', 10_000),
+          clientesConcurrentes: leerNumeroOpcion(argv, '--clientes', 50),
+          semilla: leerOpcion(argv, '--semilla', 'qa-resiliencia-red'),
+        };
+      } catch (err) {
+        process.stderr.write(`Error: ${err.message}\n`);
+        return 1;
+      }
+
+      const formatoMarkdown = argv.includes('--markdown');
+      let simulacion = null;
+      if (simularBackoff) {
+        try {
+          simulacion = simularBackoffJitters(opcionesSim);
+        } catch (err) {
+          process.stderr.write(`Error: ${err.message}\n`);
+          return 1;
+        }
+      }
+
+      if (!rutaArchivo && !rutaDir) {
+        if (formatoMarkdown) {
+          process.stdout.write(`${formatearReporteResilienciaRedMarkdown(simulacion)}\n`);
+        } else {
+          process.stdout.write(`${JSON.stringify(simulacion, null, 2)}\n`);
+        }
+        return 0;
+      }
+
+      const entrada = rutaArchivo ? { archivo: rutaArchivo } : { directorio: rutaDir };
+      let evaluacion;
+      try {
+        evaluacion = evaluarCompuertaResilienciaRed(entrada, opciones);
+      } catch (err) {
+        process.stderr.write(`Error: ${err.message}\n`);
+        return 1;
+      }
+
+      const salida = simulacion ? { ...evaluacion, simulacionBackoff: simulacion } : evaluacion;
+      if (formatoMarkdown) {
+        process.stdout.write(`${formatearReporteResilienciaRedMarkdown(salida)}\n`);
+      } else {
+        process.stdout.write(`${JSON.stringify(salida, null, 2)}\n`);
       }
       return evaluacion.aprobada ? 0 : 1;
     }
