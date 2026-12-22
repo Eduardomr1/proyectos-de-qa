@@ -35,6 +35,7 @@ describe('cli · Integracion de linea de comandos herramientas-qa', () => {
     assert.match(res.stdout, /auditar-openapi/);
     assert.match(res.stdout, /auditar-i18n/);
     assert.match(res.stdout, /auditar-privacidad/);
+    assert.match(res.stdout, /auditar-resiliencia-red/);
   });
 
   it('exporta JSON valido para limites-texto, credenciales y vectores-owasp', () => {
@@ -1094,6 +1095,148 @@ describe('cli · Integracion de linea de comandos herramientas-qa', () => {
       ]);
       assert.equal(estrategiaInvalida.status, 1);
       assert.match(estrategiaInvalida.stderr, /estrategia invalida/);
+    } finally {
+      rmSync(dirTemporal, { recursive: true, force: true });
+    }
+  });
+
+  it('ejecuta auditar-resiliencia-red con --archivo, --dir, --simular-backoff, salida Markdown y diagnosticos de CLI', () => {
+    const dirTemporal = mkdtempSync(join(tmpdir(), 'herramientas-qa-red-cli-'));
+    try {
+      const subDir = join(dirTemporal, 'src');
+      const dirIgnorado = join(dirTemporal, 'ignorado');
+      mkdirSync(subDir, { recursive: true });
+      mkdirSync(dirIgnorado, { recursive: true });
+
+      const archivoSano = join(subDir, 'sano.js');
+      const archivoFragil = join(subDir, 'fragil.js');
+      const archivoIgnorado = join(dirIgnorado, 'legacy.js');
+
+      writeFileSync(
+        archivoSano,
+        `
+          const cb = new CircuitBreaker({ failureThreshold: 5, resetTimeoutMs: 10000 });
+          export async function consultar(url) {
+            try {
+              return await cb.fire(() => fetch(url, { signal: AbortSignal.timeout(2500) }));
+            } catch {
+              return { degradado: true };
+            }
+          }
+        `,
+        'utf8'
+      );
+      writeFileSync(
+        archivoFragil,
+        `
+          export async function enviar(payload) {
+            while (true) {
+              await fetch('https://api.local/orders', { method: 'POST', body: payload });
+              await sleep(1000);
+            }
+          }
+        `,
+        'utf8'
+      );
+      writeFileSync(archivoIgnorado, "await fetch('https://legacy.local/ping');\n", 'utf8');
+
+      // 1. Archivo sano aprueba con codigo 0
+      const okArchivo = correrCli(['auditar-resiliencia-red', '--archivo', archivoSano]);
+      assert.equal(okArchivo.status, 0);
+      const parsedOk = JSON.parse(okArchivo.stdout);
+      assert.equal(parsedOk.aprobada, true);
+      assert.equal(parsedOk.reporte.puntajeResilienciaRed, 100);
+
+      // 2. Directorio con fallas bloquea con codigo 1 y emite Markdown + simulacion adjunta
+      const failDir = correrCli([
+        'auditar-resiliencia-red',
+        '--dir',
+        dirTemporal,
+        '--ignorar-dirs',
+        'ignorado',
+        '--simular-backoff',
+        '--semilla',
+        'cli-red-2026',
+        '--markdown',
+      ]);
+      assert.equal(failDir.status, 1);
+      assert.match(failDir.stdout, /Auditoría de Resiliencia de Red .* — \*\*RECHAZADA\*\*/);
+      assert.match(failDir.stdout, /cliente-sin-timeout/);
+      assert.match(failDir.stdout, /reintentos-infinitos/);
+      assert.match(failDir.stdout, /backoff-sin-jitter/);
+      assert.match(failDir.stdout, /reintento-no-idempotente/);
+      assert.match(failDir.stdout, /Simulación de Backoff y Jitter/);
+
+      // 3. Simulacion standalone reproducible en JSON y Markdown
+      const simJson = correrCli([
+        'auditar-resiliencia-red',
+        '--simular-backoff',
+        '--intentos',
+        '4',
+        '--clientes',
+        '25',
+        '--semilla',
+        'cli-sim-seed',
+      ]);
+      assert.equal(simJson.status, 0);
+      const parsedSim = JSON.parse(simJson.stdout);
+      assert.equal(parsedSim.parametros.intentos, 4);
+      assert.equal(parsedSim.resultadosPorEstrategia.fixed.colisionPromedioPorc, 100);
+
+      const simMd = correrCli([
+        'auditar-resiliencia-red',
+        '--simular-backoff',
+        '--semilla',
+        'cli-sim-seed',
+        '--markdown',
+      ]);
+      assert.equal(simMd.status, 0);
+      assert.match(simMd.stdout, /## Simulación Determinista de Backoff y Jitter/);
+
+      // 4. --ignorar-reglas permite aprobar cuando las reglas detectadas se excluyen
+      const tolerante = correrCli([
+        'auditar-resiliencia-red',
+        '--archivo',
+        archivoFragil,
+        '--ignorar-reglas',
+        'cliente-sin-timeout,reintentos-infinitos,backoff-sin-jitter,reintento-no-idempotente,circuit-breaker-ausente,fallback-ausente',
+      ]);
+      assert.equal(tolerante.status, 0);
+      assert.equal(JSON.parse(tolerante.stdout).aprobada, true);
+
+      // 5. Diagnosticos en stderr ante argumentos faltantes, excluyentes o invalidos
+      const sinTarget = correrCli(['auditar-resiliencia-red']);
+      assert.equal(sinTarget.status, 1);
+      assert.match(sinTarget.stderr, /--archivo .* --dir .* --simular-backoff/);
+
+      const ambosTargets = correrCli([
+        'auditar-resiliencia-red',
+        '--archivo',
+        archivoSano,
+        '--dir',
+        dirTemporal,
+      ]);
+      assert.equal(ambosTargets.status, 1);
+      assert.match(ambosTargets.stderr, /no ambos/);
+
+      const puntajeInvalido = correrCli([
+        'auditar-resiliencia-red',
+        '--archivo',
+        archivoSano,
+        '--min-puntaje',
+        'abc',
+      ]);
+      assert.equal(puntajeInvalido.status, 1);
+      assert.match(puntajeInvalido.stderr, /Valor numérico inválido/);
+
+      const intentosInvalido = correrCli([
+        'auditar-resiliencia-red',
+        '--simular-backoff',
+        '--intentos',
+        '0',
+      ]);
+      assert.equal(intentosInvalido.status, 1);
+      assert.match(intentosInvalido.stderr, /intentos debe ser un entero/);
     } finally {
       rmSync(dirTemporal, { recursive: true, force: true });
     }
