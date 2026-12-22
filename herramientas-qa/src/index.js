@@ -149,3 +149,12 @@ export {
   evaluarCompuertaResilienciaRed,
   formatearReporteResilienciaRedMarkdown,
 } from './auditor-resiliencia-red.js';
+
+export {
+  REGLAS_DEPENDENCIAS,
+  calcularDistanciaLevenshtein,
+  auditarDependencias,
+  auditarDirectorioDependencias,
+  evaluarCompuertaDependencias,
+  formatearReporteDependenciasMarkdown,
+} from './auditor-dependencias.js';
