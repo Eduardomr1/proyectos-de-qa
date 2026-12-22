@@ -125,3 +125,15 @@ export {
   evaluarCompuertaPrivacidad,
   formatearReportePrivacidadMarkdown,
 } from './auditor-privacidad.js';
+
+export {
+  REGLAS_CRITICIDAD_REGRESION,
+  PESOS_RIESGO_POR_DEFECTO,
+  normalizarInventarioPruebas,
+  normalizarCambiosDiff,
+  calcularPuntajeRiesgoPrueba,
+  priorizarSuiteRegresion,
+  evaluarCompuertaRegresion,
+  priorizarDesdeArchivos,
+  formatearReporteRegresionMarkdown,
+} from './priorizador-regresion.js';

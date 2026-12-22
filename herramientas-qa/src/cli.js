@@ -38,6 +38,9 @@ import {
   redactarTextoSensible,
   evaluarCompuertaPrivacidad,
   formatearReportePrivacidadMarkdown,
+  priorizarDesdeArchivos,
+  evaluarCompuertaRegresion,
+  formatearReporteRegresionMarkdown,
 } from './index.js';
 
 function extraerDefinicionModelo(datos) {
@@ -127,6 +130,9 @@ Comandos disponibles:
 
   auditar-privacidad (--archivo <ruta> | --dir <directorio>) [--redactar] [--estilo-redaccion etiqueta|mascara|hash] [--min-puntaje N] [--max-criticas N] [--max-altas N] [--max-medias N] [--max-bajas N] [--max-total N] [--ignorar-reglas r1,r2] [--ignorar-dirs d1,d2] [--umbral-entropia N] [--sin-entropia] [--markdown]
       Audita secretos, entropia Shannon, PII (tarjeta Luhn, CURP, RFC, SSN, IBAN, email, telefono) y fugas en logs; opcionalmente redacta archivos sensibles.
+
+  priorizar-regresion --inventario <tests.json> [--cambios <diff.txt|cambios.json>] [--cambios-lista a.js,b.js] [--dependencias <deps.json>] [--presupuesto-ms N] [--estrategia eficiencia|riesgo|optimo] [--min-cobertura-riesgo N] [--min-cobertura-impacto N] [--max-criticas-diferidas N] [--markdown]
+      Prioriza suites de regresion por riesgo (cambios, dependencias, criticidad, fallos y flakiness) dentro de un presupuesto de tiempo CI.
 `;
   process.stdout.write(texto);
 }
@@ -701,6 +707,65 @@ export function ejecutarCli(argv = process.argv.slice(2)) {
 
       if (formatoMarkdown) {
         process.stdout.write(`${formatearReportePrivacidadMarkdown(evaluacion)}\n`);
+      } else {
+        process.stdout.write(`${JSON.stringify(evaluacion, null, 2)}\n`);
+      }
+      return evaluacion.aprobada ? 0 : 1;
+    }
+
+    case 'priorizar-regresion': {
+      const rutaInventario = leerOpcion(argv, '--inventario');
+      if (!rutaInventario) {
+        process.stderr.write('Error: se requiere especificar --inventario <tests.json>.\n');
+        return 1;
+      }
+
+      const rutaCambios = leerOpcion(argv, '--cambios');
+      const cambiosLista = leerOpcion(argv, '--cambios-lista');
+      const rutaDependencias = leerOpcion(argv, '--dependencias');
+      const estrategia = leerOpcion(argv, '--estrategia', 'eficiencia');
+
+      if (!['eficiencia', 'riesgo', 'optimo'].includes(estrategia)) {
+        process.stderr.write(
+          `Error: estrategia invalida "${estrategia}". Usa eficiencia, riesgo u optimo.\n`
+        );
+        return 1;
+      }
+
+      let presupuestoMs;
+      let minCoberturaRiesgoPorc;
+      let minCoberturaImpactoPorc;
+      let maxPruebasCriticasDiferidas;
+      try {
+        presupuestoMs = leerNumeroOpcion(argv, '--presupuesto-ms', Infinity);
+        minCoberturaRiesgoPorc = leerNumeroOpcion(argv, '--min-cobertura-riesgo', 80);
+        minCoberturaImpactoPorc = leerNumeroOpcion(argv, '--min-cobertura-impacto', 100);
+        maxPruebasCriticasDiferidas = leerNumeroOpcion(argv, '--max-criticas-diferidas', 0);
+      } catch (err) {
+        process.stderr.write(`Error: ${err.message}\n`);
+        return 1;
+      }
+
+      const plan = priorizarDesdeArchivos({
+        rutaInventario,
+        rutaCambios,
+        rutaDependencias,
+        opciones: {
+          cambios: cambiosLista ?? [],
+          presupuestoMs,
+          estrategia,
+        },
+      });
+
+      const evaluacion = evaluarCompuertaRegresion(plan, {
+        minCoberturaRiesgoPorc,
+        minCoberturaImpactoPorc,
+        maxPruebasCriticasDiferidas,
+      });
+
+      const formatoMarkdown = argv.includes('--markdown');
+      if (formatoMarkdown) {
+        process.stdout.write(`${formatearReporteRegresionMarkdown(evaluacion)}\n`);
       } else {
         process.stdout.write(`${JSON.stringify(evaluacion, null, 2)}\n`);
       }
