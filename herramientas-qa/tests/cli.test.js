@@ -1019,4 +1019,83 @@ describe('cli · Integracion de linea de comandos herramientas-qa', () => {
       rmSync(dirTemporal, { recursive: true, force: true });
     }
   });
+
+  it('ejecuta priorizar-regresion con presupuesto CI, diff, dependencias, salida Markdown y diagnosticos', () => {
+    const dirTemporal = mkdtempSync(join(tmpdir(), 'herramientas-qa-reg-cli-'));
+    try {
+      const rutaInv = join(dirTemporal, 'inventario.json');
+      const rutaCambios = join(dirTemporal, 'cambios.txt');
+      const rutaDeps = join(dirTemporal, 'deps.json');
+
+      writeFileSync(
+        rutaInv,
+        JSON.stringify([
+          { nombre: 'smoke-ping', modulos: ['src/health.js'], duracionMs: 200, etiquetas: ['smoke'] },
+          {
+            nombre: 'auth-session',
+            modulos: ['src/auth.js'],
+            duracionMs: 800,
+            fallosRecientes: 1,
+            ejecucionesRecientes: 4,
+          },
+          { nombre: 'pagos-orden', modulos: ['src/pagos.js'], duracionMs: 1000 },
+          { nombre: 'e2e-lento', modulos: ['src/reportes.js'], duracionMs: 10000 },
+        ]),
+        'utf8'
+      );
+      writeFileSync(rutaCambios, 'src/auth.js\n', 'utf8');
+      writeFileSync(rutaDeps, JSON.stringify({ 'src/pagos.js': ['src/auth.js'] }), 'utf8');
+
+      // 1. Presupuesto suficiente aprueba compuerta con codigo 0
+      const okRes = correrCli([
+        'priorizar-regresion',
+        '--inventario',
+        rutaInv,
+        '--cambios',
+        rutaCambios,
+        '--dependencias',
+        rutaDeps,
+        '--presupuesto-ms',
+        '2500',
+        '--min-cobertura-riesgo',
+        '70',
+      ]);
+      assert.equal(okRes.status, 0);
+      const parsedOk = JSON.parse(okRes.stdout);
+      assert.equal(parsedOk.aprobada, true);
+      assert.equal(parsedOk.resumen.coberturaImpactoPorc, 100);
+
+      // 2. Presupuesto insuficiente bloquea con codigo 1 y emite Markdown
+      const failRes = correrCli([
+        'priorizar-regresion',
+        '--inventario',
+        rutaInv,
+        '--cambios-lista',
+        'src/auth.js',
+        '--presupuesto-ms',
+        '500',
+        '--markdown',
+      ]);
+      assert.equal(failRes.status, 1);
+      assert.match(failRes.stdout, /Compuerta BLOQUEADA · Priorizador de Regresion/);
+      assert.match(failRes.stdout, /Violaciones de Compuerta/);
+
+      // 3. Diagnosticos en stderr ante argumentos faltantes o invalidos
+      const sinInv = correrCli(['priorizar-regresion']);
+      assert.equal(sinInv.status, 1);
+      assert.match(sinInv.stderr, /--inventario/);
+
+      const estrategiaInvalida = correrCli([
+        'priorizar-regresion',
+        '--inventario',
+        rutaInv,
+        '--estrategia',
+        'aleatoria',
+      ]);
+      assert.equal(estrategiaInvalida.status, 1);
+      assert.match(estrategiaInvalida.stderr, /estrategia invalida/);
+    } finally {
+      rmSync(dirTemporal, { recursive: true, force: true });
+    }
+  });
 });
