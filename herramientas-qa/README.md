@@ -5,7 +5,7 @@
 [![Dependencies](https://img.shields.io/badge/Dependencies-0%20(Zero%20Supply--Chain%20Risk)-059669)](#)
 [![Test Runner](https://img.shields.io/badge/Runner-node%3Atest%20(100%25%20Pass)-2563eb)](#)
 
-Biblioteca modular y herramienta de línea de comandos (CLI) construida exclusivamente sobre APIs nativas de **Node.js 22** (`node:crypto`, `node:test`, `node:assert/strict`, `node:fs`) con **cero dependencias externas**, diseñada para estandarizar trece pilares críticos de automatización QA e Ingeniería de Confiabilidad:
+Biblioteca modular y herramienta de línea de comandos (CLI) construida exclusivamente sobre APIs nativas de **Node.js 22** (`node:crypto`, `node:test`, `node:assert/strict`, `node:fs`) con **cero dependencias externas**, diseñada para estandarizar catorce pilares críticos de automatización QA e Ingeniería de Confiabilidad:
 
 1. **Generación Determinista de Datos y Análisis de Valores Límite (BVA / EP):** Semillas reproducibles mediante `SHA-256` + `Mulberry32` para replicar fallos de CI exactamente iguales en entorno local, junto con fronteras numéricas IEEE-754 (`-0`, `0.1+0.2`, `MAX_SAFE_INTEGER`), vectores de entrada hostil sanitizados para regresión (*fuzzing* inocuo) y límites de calendario/zona horaria (años bisiestos y desfases `America/Mazatlan` vs UTC).
 2. **Validación Estricta de Contratos JSON Schema & Presupuestos HTTP SLA:** Detección temprana de deriva de tipos (`0`/`1` frente a `boolean` como en `BUG-006`), propiedades filtradas no documentadas (`additionalProperties: false`) y violaciones de latencia.
@@ -20,6 +20,7 @@ Biblioteca modular y herramienta de línea de comandos (CLI) construida exclusiv
 11. **Auditor de Especificaciones OpenAPI 3.x y Detector de Drift Contractual:** Parser y resolvedor `$ref` local con protección contra ciclos; audita operaciones mutantes sin esquema de seguridad, parámetros sin `schema`, ausencia de respuestas de error `4xx`/`5xx`, `operationId` faltante o duplicado y esquemas sin restricciones (`maxLength`, `enum`, `properties`); compara versiones contra una especificación base para detectar cambios rupturistas (*breaking changes*: endpoints eliminados, nuevos campos/parámetros obligatorios, cambios de tipo, enums restringidos o propiedades de respuesta eliminadas) con compuerta CI y reporte Markdown.
 12. **Auditor de Catálogos i18n, Interpolación, Plurales ICU y Expansión Visual:** Aplanado seguro de catálogos JSON anidados (`auth.login.title`), detección de claves faltantes, huérfanas, vacías o sin traducir; verificación de paridad de placeholders (`{{var}}`, `{0}`, `%s`, `%1$s`, `%{var}`, `${var}`), bloques `plural`/`select`/`selectordinal` ICU validados con `Intl.PluralRules` nativo por idioma destino, paridad de etiquetas HTML/Markdown, control de ratio de expansión visual UI, puntaje `puntajeI18n` (0–100), auditoría multi-locale, compuerta CI y reporte Markdown.
 13. **Auditor de Privacidad, PII, Secretos y Fugas en Logs + Redactor Seguro:** Detección de credenciales en duro, llaves privadas PEM, tokens de proveedores nube/SaaS, URIs con contraseñas, tokens Bearer/JWT y secretos de alta entropía Shannon; validadores estrictos de PII global y LATAM (tarjetas de pago vía Luhn, CURP mexicana con dígito verificador RENAPO, RFC, US SSN, IBAN Mod-97, correos y teléfonos); detección de fugas en sentencias de log, soporte de allowlists y supresiones `privacidad-ignore`, redacción segura (`etiqueta`, `mascara`, `hash`), escaneo recursivo de archivos/directorios, puntaje `puntajePrivacidad` (0–100), compuerta CI y reporte Markdown.
+14. **Priorizador de Regresión Basado en Riesgo & Planificador de Presupuesto CI:** Puntaje de riesgo (0–100) y densidad de riesgo por segundo combinando impacto directo sobre archivos modificados (*diff*), propagación transitiva por grafo de dependencias (con protección contra ciclos), inferencia de criticidad de negocio/seguridad (`auth`, `pagos`, `seguridad`, `contratos`, `core`), tasa de fallos recientes y *flakiness*; selección dentro de presupuesto de tiempo CI mediante estrategias `eficiencia`, `riesgo` u `optimo` (mochila 0/1 DP), prioridad para pruebas `smoke`/`obligatoria`, compuerta CI (`evaluarCompuertaRegresion`) y reporte Markdown para PRs.
 
 ---
 
@@ -41,6 +42,7 @@ flowchart TB
     Barrel --> OpenApi["auditor-openapi.js<br/>OpenAPI 3.x + Resolucion $ref<br/>Seguridad, Drift & Gate CI"]
     Barrel --> I18n["auditor-i18n.js<br/>Catalogos, ICU PluralRules<br/>Placeholders, Tags & Expansion"]
     Barrel --> Priv["auditor-privacidad.js<br/>Secretos, Shannon & PII (Luhn/CURP)<br/>Redactor Seguro & Gate CI"]
+    Barrel --> Reg["priorizador-regresion.js<br/>Riesgo, Dependencias & Mochila DP<br/>Presupuesto CI & Gate PR"]
 ```
 
 > 📖 **Justificación arquitectónica:** Consulta [`docs/arquitectura/adr-001-contratos-y-datos-deterministas.md`](../docs/arquitectura/adr-001-contratos-y-datos-deterministas.md).
@@ -114,6 +116,9 @@ node src/cli.js auditar-i18n --base ./locales/en.json --dir ./locales --min-punt
 # 16. Auditar privacidad, secretos, PII (Luhn/CURP/RFC/IBAN/SSN) y fugas en logs, o redactar archivos sensibles
 node src/cli.js auditar-privacidad --dir ./src --min-puntaje 85 --markdown
 node src/cli.js auditar-privacidad --archivo ./logs-app.txt --redactar --estilo-redaccion etiqueta
+
+# 17. Priorizar suite de regresion por riesgo dentro de presupuesto de tiempo CI
+node src/cli.js priorizar-regresion --inventario ./tests-inventario.json --cambios ./git-diff.txt --dependencias ./deps.json --presupuesto-ms 30000 --estrategia optimo --markdown
 ```
 
 ---
@@ -153,6 +158,9 @@ import {
   redactarTextoSensible,
   evaluarCompuertaPrivacidad,
   formatearReportePrivacidadMarkdown,
+  priorizarSuiteRegresion,
+  evaluarCompuertaRegresion,
+  formatearReporteRegresionMarkdown,
 } from './src/index.js';
 
 const rng = crearGeneradorDeterminista('semilla-reproducible-2026');
@@ -262,6 +270,16 @@ const reporteI18nMd = formatearReporteI18nMarkdown(compuertaI18n);
 const compuertaPrivacidad = evaluarCompuertaPrivacidad({ directorio: './src' }, { minPuntaje: 85, maxCriticas: 0 });
 const reportePrivacidadMd = formatearReportePrivacidadMarkdown(compuertaPrivacidad);
 const textoSeguro = redactarTextoSensible('contacto: usuario@empresa.mx', { estilo: 'etiqueta' });
+
+// Priorizacion de regresion basada en riesgo y presupuesto de tiempo CI
+const planRegresion = priorizarSuiteRegresion(inventarioPruebas, {
+  cambios: ['src/auth.js'],
+  dependencias: { 'src/pagos.js': ['src/auth.js'] },
+  presupuestoMs: 30000,
+  estrategia: 'optimo',
+});
+const compuertaRegresion = evaluarCompuertaRegresion(planRegresion, { minCoberturaRiesgoPorc: 80 });
+const reporteRegresionMd = formatearReporteRegresionMarkdown(compuertaRegresion);
 ```
 
 ---
@@ -283,4 +301,5 @@ const textoSeguro = redactarTextoSensible('contacto: usuario@empresa.mx', { esti
 | `tests/auditor-openapi.test.js` | Parser OpenAPI 3.x y resolución `$ref` local con detección de ciclos, auditoría de mutaciones sin seguridad, parámetros sin `schema`, `operationId` duplicado, esquemas laxos, detección de *breaking changes* contra versión base, compuerta CI y reporte Markdown. |
 | `tests/auditor-i18n.test.js` | Aplanado seguro de catálogos JSON anidados, extracción de placeholders (`{{var}}`, `{0}`, `%s`, `%{var}`, `${var}`, `%1$s`), parser ICU `plural`/`select`/`selectordinal` con validación de categorías por locale vía `Intl.PluralRules`, paridad HTML/Markdown, control de expansión visual UI, auditoría multi-locale, compuerta CI y reporte Markdown. |
 | `tests/auditor-privacidad.test.js` | Validadores de entropía Shannon, tarjetas vía Luhn, CURP con dígito RENAPO, RFC e IBAN Mod-97; detección de llaves PEM, tokens de nube, URIs con credenciales, JWT/Bearer, asignaciones literales y fugas en logs; allowlists/supresiones `privacidad-ignore`, redacción segura (`etiqueta`, `mascara`, `hash`), escaneo recursivo de directorios omitiendo binarios, compuerta CI y reporte Markdown. |
-| `tests/cli.test.js` | Pruebas de integración en subproceso real (`execFileSync`) verificando salida JSON/CSV/Markdown y códigos de salida POSIX (`0` aprobado / `1` bloqueado) para todos los subcomandos, incluyendo `auditar-a11y`, `calcular-contraste`, `auditar-cobertura`, `matriz-pairwise`, `auditar-pares`, `evaluar-rendimiento`, `auditar-tests`, `auditar-har`, `auditar-openapi`, `auditar-i18n` y `auditar-privacidad`. |
+| `tests/priorizador-regresion.test.js` | Normalización de inventarios y diffs (`git diff --name-only`), puntuación de riesgo (impacto directo, grafo transitivo de dependencias con ciclos, criticidad, fallos recientes y *flakiness*), estrategias `eficiencia`, `riesgo` y `optimo` (mochila 0/1 DP), compuerta CI y reporte Markdown para PRs. |
+| `tests/cli.test.js` | Pruebas de integración en subproceso real (`execFileSync`) verificando salida JSON/CSV/Markdown y códigos de salida POSIX (`0` aprobado / `1` bloqueado) para todos los subcomandos, incluyendo `auditar-a11y`, `calcular-contraste`, `auditar-cobertura`, `matriz-pairwise`, `auditar-pares`, `evaluar-rendimiento`, `auditar-tests`, `auditar-har`, `auditar-openapi`, `auditar-i18n`, `auditar-privacidad` y `priorizar-regresion`. |
