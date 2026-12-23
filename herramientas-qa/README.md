@@ -5,7 +5,7 @@
 [![Dependencies](https://img.shields.io/badge/Dependencies-0%20(Zero%20Supply--Chain%20Risk)-059669)](#)
 [![Test Runner](https://img.shields.io/badge/Runner-node%3Atest%20(100%25%20Pass)-2563eb)](#)
 
-Biblioteca modular y herramienta de línea de comandos (CLI) construida exclusivamente sobre APIs nativas de **Node.js 22** (`node:crypto`, `node:test`, `node:assert/strict`, `node:fs`) con **cero dependencias externas**, diseñada para estandarizar dieciséis pilares críticos de automatización QA e Ingeniería de Confiabilidad:
+Biblioteca modular y herramienta de línea de comandos (CLI) construida exclusivamente sobre APIs nativas de **Node.js 22** (`node:crypto`, `node:test`, `node:assert/strict`, `node:fs`) con **cero dependencias externas**, diseñada para estandarizar diecisiete pilares críticos de automatización QA e Ingeniería de Confiabilidad:
 
 1. **Generación Determinista de Datos y Análisis de Valores Límite (BVA / EP):** Semillas reproducibles mediante `SHA-256` + `Mulberry32` para replicar fallos de CI exactamente iguales en entorno local, junto con fronteras numéricas IEEE-754 (`-0`, `0.1+0.2`, `MAX_SAFE_INTEGER`), vectores de entrada hostil sanitizados para regresión (*fuzzing* inocuo) y límites de calendario/zona horaria (años bisiestos y desfases `America/Mazatlan` vs UTC).
 2. **Validación Estricta de Contratos JSON Schema & Presupuestos HTTP SLA:** Detección temprana de deriva de tipos (`0`/`1` frente a `boolean` como en `BUG-006`), propiedades filtradas no documentadas (`additionalProperties: false`) y violaciones de latencia.
@@ -23,6 +23,7 @@ Biblioteca modular y herramienta de línea de comandos (CLI) construida exclusiv
 14. **Priorizador de Regresión Basado en Riesgo & Planificador de Presupuesto CI:** Puntaje de riesgo (0–100) y densidad de riesgo por segundo combinando impacto directo sobre archivos modificados (*diff*), propagación transitiva por grafo de dependencias (con protección contra ciclos), inferencia de criticidad de negocio/seguridad (`auth`, `pagos`, `seguridad`, `contratos`, `core`), tasa de fallos recientes y *flakiness*; selección dentro de presupuesto de tiempo CI mediante estrategias `eficiencia`, `riesgo` u `optimo` (mochila 0/1 DP), prioridad para pruebas `smoke`/`obligatoria`, compuerta CI (`evaluarCompuertaRegresion`) y reporte Markdown para PRs.
 15. **Auditor de Resiliencia de Red, Timeouts, Backoff Jitter & Circuit-Breaker + Simulador Determinista:** Análisis estático de clientes HTTP (`fetch`, `axios`, `axios.create`, `http.request`, `got`, `ky`) y políticas JSON/JS para detectar ausencia o exceso de timeouts / `AbortController` / `AbortSignal.timeout`, bucles o recursiones con reintentos infinitos o desbordados, estrategias de espera fija sin jitter (*thundering herd*), reintentos inseguros sobre métodos no idempotentes (`POST`/`PATCH`) sin `Idempotency-Key` y ausencia de *circuit breaker* o *fallback*; incluye supresiones en línea `resiliencia-ignore`, escaneo recursivo, simulador determinista de colisiones (`simularBackoffJitters`: `fixed`, `exponential`, `full-jitter`, `equal-jitter`, `decorrelated-jitter`), puntaje `puntajeResilienciaRed` (0–100), compuerta CI (`evaluarCompuertaResilienciaRed`) y reporte Markdown.
 16. **Auditor de Dependencias y Supply Chain (`DEP001`–`DEP006`):** Auditoría sin dependencias de `package.json` y `package-lock.json` (v1/v2/v3) cubriendo scripts de ciclo de vida riesgosos (`preinstall`/`install`/`postinstall`/`prepare` con `curl|wget | sh`, `eval`, `base64`, `powershell`, exfiltración de `process.env`) y hooks `hasInstallScript` en el lockfile (`DEP001`); rangos de versión no deterministas (`*`, `latest`, `>=` sin techo, `x`), URLs `http://`/`git+http://` y repos Git sin commit SHA fijado (`DEP002`); integridad del lockfile (`integrity` faltante, `sha1-`, `resolved` por `http://`, desincronización semver contra `package.json`, `DEP003`); política de licencias SPDX (`licenciasProhibidas`, `licenciasPermitidas`, licencia ausente/`UNLICENSED`, `DEP004`); higiene del manifiesto (duplicados entre `dependencies`/`devDependencies` y ausencia de `engines`, `DEP005`); y detección de posible *typosquatting* mediante distancia de Levenshtein = 1 contra paquetes populares del ecosistema Node (`DEP006`), con puntaje `puntajeDependencias` (0–100), compuerta CI y reporte Markdown.
+17. **Auditor de Contratos GraphQL SDL y Seguridad de Consultas (`GQL-001`–`GQL-007`):** Lexer y parser ligero sin dependencias para esquemas GraphQL SDL (`type`, `input`, `enum`, `interface`, `union`, `scalar`, `schema`, `extend`, directivas y descripciones `"""..."""`) y documentos de consulta; audita campos de lista sin paginación (`first`/`limit`/`take`/`pageSize`/`after`, `GQL-001`), mutaciones y campos sensibles (`password`, `token`, `secret`, `ssn`, `creditCard`, `admin*`, `delete*`) sin directivas de autorización (`@auth`/`@requiresRole`/`@hasScope`/`@authenticated`, `GQL-002`), `@deprecated` sin `reason` explícito (`GQL-003`), profundidad excesiva de consultas, abuso de aliases (*alias batching*) y fragmentos recursivos cíclicos (`GQL-004`), introspección en producción (`__schema`/`__type`, `GQL-005`), detector determinista de cambios destructivos (*breaking changes*) entre esquema SDL base y candidato (`GQL-006`) y documentación pública (`GQL-007`), con puntaje `puntajeGraphql` (0–100), compuerta CI bloqueante (`0`/`1`/`2`) y reporte Markdown.
 
 ---
 
@@ -47,6 +48,7 @@ flowchart TB
     Barrel --> Reg["priorizador-regresion.js<br/>Riesgo, Dependencias & Mochila DP<br/>Presupuesto CI & Gate PR"]
     Barrel --> Net["auditor-resiliencia-red.js<br/>Timeouts, Backoff Jitter & CB<br/>Idempotencia POST & Simulador"]
     Barrel --> Dep["auditor-dependencias.js<br/>Supply Chain DEP001-DEP006<br/>Lockfile, Licencias & Levenshtein"]
+    Barrel --> Gql["auditor-graphql.js<br/>Parser SDL + Reglas GQL-001..007<br/>Breaking Changes, Depth & Gate CI"]
 ```
 
 > 📖 **Justificación arquitectónica:** Consulta [`docs/arquitectura/adr-001-contratos-y-datos-deterministas.md`](../docs/arquitectura/adr-001-contratos-y-datos-deterministas.md).
@@ -130,6 +132,9 @@ node src/cli.js auditar-resiliencia-red --simular-backoff --intentos 5 --cliente
 
 # 19. Auditar dependencias y supply chain (DEP001-DEP006) con licencias, lockfile y compuerta CI
 node src/cli.js auditar-dependencias --ruta . --licencias-prohibidas GPL-3.0,AGPL-3.0 --puntaje-minimo 85 --formato markdown --compuerta
+
+# 20. Auditar contratos GraphQL SDL, seguridad de consultas y breaking changes contra esquema base (GQL-001 a GQL-007)
+node src/cli.js auditar-graphql --esquema ./schema.graphql --esquema-base ./schema-base.graphql --consulta ./query.graphql --profundidad-maxima 6 --max-aliases 10 --puntaje-minimo 85 --formato markdown --salida ./reporte-graphql.md
 ```
 
 ---
@@ -179,6 +184,11 @@ import {
   auditarDirectorioDependencias,
   evaluarCompuertaDependencias,
   formatearReporteDependenciasMarkdown,
+  auditarEsquemaGraphql,
+  auditarConsultaGraphql,
+  compararEsquemasGraphql,
+  evaluarCompuertaGraphql,
+  formatearReporteGraphqlMarkdown,
 } from './src/index.js';
 
 const rng = crearGeneradorDeterminista('semilla-reproducible-2026');
@@ -308,6 +318,16 @@ const reporteRedMd = formatearReporteResilienciaRedMarkdown({ ...compuertaRed, s
 const reporteDeps = auditarDirectorioDependencias('.', { licenciasProhibidas: ['GPL-3.0', 'AGPL-3.0'] });
 const compuertaDeps = evaluarCompuertaDependencias(reporteDeps, { puntajeMinimo: 85, maxCriticas: 0 });
 const reporteDepsMd = formatearReporteDependenciasMarkdown(reporteDeps, compuertaDeps);
+
+// Auditoria de contratos GraphQL SDL, seguridad de consultas y breaking changes (GQL-001 a GQL-007)
+const reporteGql = auditarEsquemaGraphql(sdlCandidato, {
+  esquemaBase: sdlBase,
+  consulta: consultaProduccion,
+  profundidadMaxima: 6,
+  maxAliases: 10,
+});
+const compuertaGql = evaluarCompuertaGraphql(reporteGql, { puntajeMinimo: 85, maxCriticos: 0, maxAltos: 0 });
+const reporteGqlMd = formatearReporteGraphqlMarkdown(reporteGql, compuertaGql);
 ```
 
 ---
@@ -332,4 +352,5 @@ const reporteDepsMd = formatearReporteDependenciasMarkdown(reporteDeps, compuert
 | `tests/priorizador-regresion.test.js` | Normalización de inventarios y diffs (`git diff --name-only`), puntuación de riesgo (impacto directo, grafo transitivo de dependencias con ciclos, criticidad, fallos recientes y *flakiness*), estrategias `eficiencia`, `riesgo` y `optimo` (mochila 0/1 DP), compuerta CI y reporte Markdown para PRs. |
 | `tests/auditor-resiliencia-red.test.js` | Análisis estático de clientes HTTP (`fetch`, `axios`, `axios.create`, `http.request`, `got`, `ky`) y políticas JSON/JS; reglas de timeouts/AbortController, reintentos infinitos o excesivos, backoff sin jitter, `POST`/`PATCH` sin `Idempotency-Key`, *circuit breaker* y *fallback*; supresiones `resiliencia-ignore`, escaneo de directorios, simulador determinista `simularBackoffJitters`, compuerta CI y reporte Markdown. |
 | `tests/auditor-dependencias.test.js` | Catálogo inmutable `DEP001`–`DEP006`, distancia exacta de Levenshtein, scripts de ciclo de vida riesgosos y `hasInstallScript`, rangos de versión inseguros y Git sin SHA, integridad/sincronización semver de `package-lock.json` (v1/v3), políticas de licencias SPDX, higiene del manifiesto, detección de *typosquatting*, escaneo de directorios, compuerta CI, reporte Markdown e integración CLI `auditar-dependencias`. |
+| `tests/auditor-graphql.test.js` | Catálogo inmutable `GQL-001`–`GQL-007`, parser SDL ligero (`type`/`input`/`enum`/`interface`/`union`/`scalar`/`extend`/directivas/descripciones), paginación en listas, autorización en mutaciones y campos sensibles, `@deprecated` sin `reason`, auditoría de consultas (profundidad máxima, *alias batching*, ciclos en fragmentos e introspección `__schema`/`__type`), detector determinista de *breaking changes*, compuerta CI, reporte Markdown e integración CLI `auditar-graphql` (códigos `0`/`1`/`2`). |
 | `tests/cli.test.js` | Pruebas de integración en subproceso real (`execFileSync`) verificando salida JSON/CSV/Markdown y códigos de salida POSIX (`0` aprobado / `1` bloqueado) para todos los subcomandos, incluyendo `auditar-a11y`, `calcular-contraste`, `auditar-cobertura`, `matriz-pairwise`, `auditar-pares`, `evaluar-rendimiento`, `auditar-tests`, `auditar-har`, `auditar-openapi`, `auditar-i18n`, `auditar-privacidad`, `priorizar-regresion` y `auditar-resiliencia-red`. |
