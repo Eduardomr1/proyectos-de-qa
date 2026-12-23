@@ -53,6 +53,10 @@ import {
   formatearReporteGraphqlMarkdown,
   evaluarCompuertaMigraciones,
   formatearReporteMigracionesMarkdown,
+  auditarSqlMigracion,
+  auditarDirectorioSql,
+  evaluarCompuertaSqlMigraciones,
+  formatearReporteSqlMigracionesMarkdown,
 } from './index.js';
 
 function extraerDefinicionModelo(datos) {
@@ -157,6 +161,9 @@ Comandos disponibles:
 
   auditar-migraciones (--archivo <ruta.sql|js> | --dir <directorio>) [--exigir-rollback [true|false] | --sin-exigir-rollback] [--min-puntaje N] [--puntaje-minimo N] [--max-criticas N] [--max-altas N] [--max-medias N] [--max-bajas N] [--max-total N] [--ignorar-reglas r1,r2] [--ignorar-dirs d1,d2] [--formato json|markdown] [--markdown]
       Audita migraciones SQL/JS (MIG001-MIG006: DDL destructivo, bloqueos sin CONCURRENTLY, ausencia de rollback -- down / down(), estrechamiento ALTER COLUMN, idempotencia e higiene) con compuerta CI.
+
+  auditar-sql (--ruta <dir|archivo.sql> | --archivo <archivo.sql>) [--motor postgres|mysql|sqlite|generico] [--requerir-rollback] [--verificar-secuencia] [--puntaje-minimo N] [--max-criticos N] [--max-altos N] [--severidad-maxima ninguna|baja|media|alta|critica] [--ignorar-reglas r1,r2] [--formato json|markdown] [--compuerta]
+      Audita migraciones SQL y seguridad DDL (SQL001-SQL007: operaciones destructivas, ADD COLUMN NOT NULL sin DEFAULT, CREATE INDEX sin CONCURRENTLY, ALTER/MODIFY COLUMN bloqueante, UPDATE/DELETE sin WHERE, transacciones/rollback y credenciales literales) con compuerta CI opcional.
 `;
   process.stdout.write(texto);
 }
@@ -1215,6 +1222,138 @@ export function ejecutarCli(argv = process.argv.slice(2)) {
         process.stdout.write(`${JSON.stringify(evaluacion, null, 2)}\n`);
       }
       return evaluacion.aprobada ? 0 : 1;
+    }
+
+    case 'auditar-sql': {
+      const ruta = leerOpcion(argv, '--ruta');
+      const rutaArchivo = leerOpcion(argv, '--archivo');
+      if (!ruta && !rutaArchivo) {
+        process.stderr.write(
+          'Error: se requiere especificar --ruta <directorio|archivo.sql> o --archivo <archivo.sql>.\n'
+        );
+        return 1;
+      }
+      if (ruta && rutaArchivo) {
+        process.stderr.write('Error: especifique solo --ruta o --archivo, no ambos simultaneamente.\n');
+        return 1;
+      }
+
+      const formatoExplicito = leerOpcion(argv, '--formato');
+      const formato = (formatoExplicito ?? (argv.includes('--markdown') ? 'markdown' : 'json')).toLowerCase();
+      if (!['json', 'markdown'].includes(formato)) {
+        process.stderr.write(`Error: formato no soportado "${formato}". Usa json o markdown.\n`);
+        return 1;
+      }
+
+      const motor = leerOpcion(argv, '--motor', 'postgres');
+      const requerirRollback = argv.includes('--requerir-rollback');
+      const verificarSecuencia = argv.includes('--verificar-secuencia');
+      const activarCompuerta = argv.includes('--compuerta');
+      const severidadMaxima = leerOpcion(argv, '--severidad-maxima', null);
+
+      const ignorarReglasRaw = leerOpcion(argv, '--ignorar-reglas');
+      const reglasDesactivadas = ignorarReglasRaw
+        ? ignorarReglasRaw
+            .split(',')
+            .map((item) => item.trim())
+            .filter(Boolean)
+        : [];
+
+      let opcionesCompuerta;
+      try {
+        const puntajeMinimo = leerNumeroOpcion(
+          argv,
+          '--puntaje-minimo',
+          leerNumeroOpcion(argv, '--min-puntaje', 80)
+        );
+        if (puntajeMinimo < 0 || puntajeMinimo > 100) {
+          throw new RangeError(
+            `--puntaje-minimo debe estar entre 0 y 100 (recibido: ${puntajeMinimo}).`
+          );
+        }
+        opcionesCompuerta = {
+          puntajeMinimo,
+          maxHallazgosCriticos: leerNumeroOpcion(
+            argv,
+            '--max-criticos',
+            leerNumeroOpcion(argv, '--max-criticas', 0)
+          ),
+          maxHallazgosAltos: leerNumeroOpcion(
+            argv,
+            '--max-altos',
+            leerNumeroOpcion(argv, '--max-altas', 0)
+          ),
+          maxHallazgosMedios: leerNumeroOpcion(
+            argv,
+            '--max-medios',
+            leerNumeroOpcion(argv, '--max-medias', Infinity)
+          ),
+          maxHallazgosBajos: leerNumeroOpcion(
+            argv,
+            '--max-bajos',
+            leerNumeroOpcion(argv, '--max-bajas', Infinity)
+          ),
+          ...(severidadMaxima !== null ? { severidadMaxima } : {}),
+        };
+      } catch (err) {
+        process.stderr.write(`Error: ${err.message}\n`);
+        return 1;
+      }
+
+      let reporte;
+      try {
+        const opcionesAuditoria = {
+          motor,
+          requerirRollback,
+          reglasDesactivadas,
+        };
+        if (rutaArchivo) {
+          reporte = auditarSqlMigracion({
+            archivo: rutaArchivo,
+            opciones: opcionesAuditoria,
+          });
+        } else {
+          const infoRuta = statSync(resolve(ruta));
+          if (infoRuta.isDirectory()) {
+            reporte = auditarDirectorioSql(ruta, {
+              ...opcionesAuditoria,
+              verificarSecuencia,
+            });
+          } else {
+            reporte = auditarSqlMigracion({
+              archivo: ruta,
+              opciones: opcionesAuditoria,
+            });
+          }
+        }
+      } catch (err) {
+        process.stderr.write(`Error: ${err.message}\n`);
+        return 1;
+      }
+
+      if (activarCompuerta) {
+        let compuerta;
+        try {
+          compuerta = evaluarCompuertaSqlMigraciones(reporte, opcionesCompuerta);
+        } catch (err) {
+          process.stderr.write(`Error: ${err.message}\n`);
+          return 1;
+        }
+
+        if (formato === 'markdown') {
+          process.stdout.write(`${formatearReporteSqlMigracionesMarkdown(reporte, compuerta)}\n`);
+        } else {
+          process.stdout.write(`${JSON.stringify(compuerta, null, 2)}\n`);
+        }
+        return compuerta.aprobada ? 0 : 1;
+      }
+
+      if (formato === 'markdown') {
+        process.stdout.write(`${formatearReporteSqlMigracionesMarkdown(reporte)}\n`);
+      } else {
+        process.stdout.write(`${JSON.stringify(reporte, null, 2)}\n`);
+      }
+      return 0;
     }
 
     default:
