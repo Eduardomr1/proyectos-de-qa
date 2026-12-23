@@ -726,7 +726,7 @@ function auditarListaSentenciasSql({ sentencias, fase, origen, registrarHallazgo
 
         // MIG004: ALTER COLUMN TYPE / MODIFY COLUMN estrechamiento de tipo
         const matchTipo =
-          /^\s*(?:ALTER\s+(?:COLUMN\s+)?|MODIFY\s+(?:COLUMN\s+)?)([^\s]+)\s+(?:(?:SET\s+DATA\s+)?TYPE\s+([\s\S]+?)|([A-Za-z_][A-Za-z0-9_]*(?:\s+PRECISION|\s+VARYING)?(?:\s*\([^)]+\))?))/i.exec(
+          /^\s*(?:ALTER\s+(?:COLUMN\s+)?|MODIFY\s+(?:COLUMN\s+)?)([^\s]+)\s+(?:(?:SET\s+DATA\s+)?TYPE\s+([\s\S]+)$|([A-Za-z_][A-Za-z0-9_]*(?:\s+PRECISION|\s+VARYING)?(?:\s*\([^)]+\))?))/i.exec(
             clausula
           );
         if (matchTipo && !/^\s*ALTER\s+(?:COLUMN\s+)?[^\s]+\s+SET\s+(?:DEFAULT|NOT\s+NULL|STATISTICS|STORAGE)\b/i.test(clausula) && !/^\s*ALTER\s+(?:COLUMN\s+)?[^\s]+\s+DROP\s+(?:DEFAULT|NOT\s+NULL)\b/i.test(clausula)) {

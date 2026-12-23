@@ -1241,4 +1241,165 @@ describe('cli · Integracion de linea de comandos herramientas-qa', () => {
       rmSync(dirTemporal, { recursive: true, force: true });
     }
   });
+
+  it('ejecuta auditar-migraciones con --archivo, --dir, --exigir-rollback, salida Markdown y diagnosticos de CLI', () => {
+    const ayuda = correrCli(['--help']);
+    assert.equal(ayuda.status, 0);
+    assert.match(ayuda.stdout, /auditar-migraciones/);
+    assert.match(ayuda.stdout, /--exigir-rollback/);
+
+    const dirTemporal = mkdtempSync(join(tmpdir(), 'herramientas-qa-mig-cli-'));
+    try {
+      const subDir = join(dirTemporal, 'sql');
+      const dirIgnorado = join(dirTemporal, 'ignorado');
+      mkdirSync(subDir, { recursive: true });
+      mkdirSync(dirIgnorado, { recursive: true });
+
+      const archivoSeguro = join(subDir, '001_segura.sql');
+      const archivoSinDown = join(dirTemporal, '002_solo_up.sql');
+      const archivoRiesgoso = join(subDir, '002_riesgosa.sql');
+      const archivoIgnorado = join(dirIgnorado, '999_legacy.sql');
+
+      writeFileSync(
+        archivoSeguro,
+        [
+          '-- up',
+          'CREATE TABLE IF NOT EXISTS facturas (id BIGINT PRIMARY KEY);',
+          'CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_facturas_id ON facturas (id);',
+          '-- down',
+          'DROP INDEX CONCURRENTLY IF EXISTS idx_facturas_id;',
+          'DROP TABLE IF EXISTS facturas;',
+        ].join('\n'),
+        'utf8'
+      );
+
+      writeFileSync(
+        archivoSinDown,
+        'CREATE TABLE IF NOT EXISTS bitacora (id BIGINT PRIMARY KEY);\n',
+        'utf8'
+      );
+
+      writeFileSync(
+        archivoRiesgoso,
+        [
+          'DROP TABLE clientes_antiguos;',
+          'CREATE INDEX idx_clientes_mail ON clientes (email);',
+        ].join('\n'),
+        'utf8'
+      );
+
+      writeFileSync(archivoIgnorado, 'TRUNCATE TABLE produccion;\n', 'utf8');
+
+      // 1. Archivo seguro aprueba con codigo 0 y puntaje 100
+      const okArchivo = correrCli(['auditar-migraciones', '--archivo', archivoSeguro]);
+      assert.equal(okArchivo.status, 0);
+      const parsedOk = JSON.parse(okArchivo.stdout);
+      assert.equal(parsedOk.aprobada, true);
+      assert.equal(parsedOk.reporte.puntajeMigraciones, 100);
+
+      // 2. --exigir-rollback vs --sin-exigir-rollback / --exigir-rollback false
+      const failRollback = correrCli([
+        'auditar-migraciones',
+        '--archivo',
+        archivoSinDown,
+        '--exigir-rollback',
+      ]);
+      assert.equal(failRollback.status, 1);
+      const parsedFailRb = JSON.parse(failRollback.stdout);
+      assert.equal(parsedFailRb.aprobada, false);
+      assert.equal(parsedFailRb.reporte.conteoPorRegla.MIG003, 1);
+
+      const okSinRollback = correrCli([
+        'auditar-migraciones',
+        '--archivo',
+        archivoSinDown,
+        '--sin-exigir-rollback',
+      ]);
+      assert.equal(okSinRollback.status, 0);
+      assert.equal(JSON.parse(okSinRollback.stdout).aprobada, true);
+
+      const okRollbackFalse = correrCli([
+        'auditar-migraciones',
+        '--archivo',
+        archivoSinDown,
+        '--exigir-rollback',
+        'false',
+      ]);
+      assert.equal(okRollbackFalse.status, 0);
+      assert.equal(JSON.parse(okRollbackFalse.stdout).aprobada, true);
+
+      // 3. Directorio con hallazgos bloquea con codigo 1 y emite reporte Markdown
+      const failDir = correrCli([
+        'auditar-migraciones',
+        '--dir',
+        dirTemporal,
+        '--ignorar-dirs',
+        'ignorado',
+        '--markdown',
+      ]);
+      assert.equal(failDir.status, 1);
+      assert.match(failDir.stdout, /Auditoría de Migraciones SQL\/Esquema — \*\*RECHAZADA\*\*/);
+      assert.match(failDir.stdout, /MIG001/);
+      assert.match(failDir.stdout, /MIG002/);
+      assert.match(failDir.stdout, /MIG003/);
+
+      // 4. --ignorar-reglas permite aprobar cuando las reglas reportadas estan excluidas
+      const tolerante = correrCli([
+        'auditar-migraciones',
+        '--archivo',
+        archivoRiesgoso,
+        '--ignorar-reglas',
+        'MIG001,MIG002,MIG003,MIG005',
+      ]);
+      assert.equal(tolerante.status, 0);
+      assert.equal(JSON.parse(tolerante.stdout).aprobada, true);
+
+      // 5. Diagnosticos en stderr ante banderas faltantes, excluyentes o invalidas
+      const sinTarget = correrCli(['auditar-migraciones']);
+      assert.equal(sinTarget.status, 1);
+      assert.match(sinTarget.stderr, /--archivo .* o --dir/);
+
+      const ambosTargets = correrCli([
+        'auditar-migraciones',
+        '--archivo',
+        archivoSeguro,
+        '--dir',
+        dirTemporal,
+      ]);
+      assert.equal(ambosTargets.status, 1);
+      assert.match(ambosTargets.stderr, /no ambos/);
+
+      const formatoInvalido = correrCli([
+        'auditar-migraciones',
+        '--archivo',
+        archivoSeguro,
+        '--formato',
+        'xml',
+      ]);
+      assert.equal(formatoInvalido.status, 1);
+      assert.match(formatoInvalido.stderr, /formato no soportado/i);
+
+      const rollbackInvalido = correrCli([
+        'auditar-migraciones',
+        '--archivo',
+        archivoSeguro,
+        '--exigir-rollback',
+        'talvez',
+      ]);
+      assert.equal(rollbackInvalido.status, 1);
+      assert.match(rollbackInvalido.stderr, /valor invalido para --exigir-rollback/i);
+
+      const puntajeInvalido = correrCli([
+        'auditar-migraciones',
+        '--archivo',
+        archivoSeguro,
+        '--min-puntaje',
+        'abc',
+      ]);
+      assert.equal(puntajeInvalido.status, 1);
+      assert.match(puntajeInvalido.stderr, /Valor numérico inválido/);
+    } finally {
+      rmSync(dirTemporal, { recursive: true, force: true });
+    }
+  });
 });
