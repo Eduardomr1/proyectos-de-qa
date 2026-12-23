@@ -51,6 +51,8 @@ import {
   auditarConsultaGraphql,
   evaluarCompuertaGraphql,
   formatearReporteGraphqlMarkdown,
+  evaluarCompuertaMigraciones,
+  formatearReporteMigracionesMarkdown,
 } from './index.js';
 
 function extraerDefinicionModelo(datos) {
@@ -152,6 +154,9 @@ Comandos disponibles:
 
   auditar-graphql [--esquema <schema.graphql>] [--esquema-base <base.graphql>] [--consulta <query.graphql>] [--profundidad-maxima N] [--max-aliases N] [--permitir-introspeccion] [--formato json|markdown] [--puntaje-minimo N] [--max-criticos N] [--max-altos N] [--salida <ruta>]
       Audita contratos GraphQL SDL y seguridad de consultas (GQL-001 a GQL-007: paginacion, autorizacion, @deprecated, profundidad/aliases/ciclos, introspeccion, breaking changes y documentacion) con compuerta CI (codigos 0=aprobada, 1=rechazada, 2=error de uso/sintaxis).
+
+  auditar-migraciones (--archivo <ruta.sql|js> | --dir <directorio>) [--exigir-rollback [true|false] | --sin-exigir-rollback] [--min-puntaje N] [--puntaje-minimo N] [--max-criticas N] [--max-altas N] [--max-medias N] [--max-bajas N] [--max-total N] [--ignorar-reglas r1,r2] [--ignorar-dirs d1,d2] [--formato json|markdown] [--markdown]
+      Audita migraciones SQL/JS (MIG001-MIG006: DDL destructivo, bloqueos sin CONCURRENTLY, ausencia de rollback -- down / down(), estrechamiento ALTER COLUMN, idempotencia e higiene) con compuerta CI.
 `;
   process.stdout.write(texto);
 }
@@ -1115,6 +1120,101 @@ export function ejecutarCli(argv = process.argv.slice(2)) {
 
       process.stdout.write(textoSalida);
       return compuerta.aprobada ? 0 : 1;
+    }
+
+    case 'auditar-migraciones': {
+      const rutaArchivo = leerOpcion(argv, '--archivo');
+      const rutaDir = leerOpcion(argv, '--dir');
+      if (!rutaArchivo && !rutaDir) {
+        process.stderr.write('Error: se requiere especificar --archivo <ruta> o --dir <directorio>.\n');
+        return 1;
+      }
+      if (rutaArchivo && rutaDir) {
+        process.stderr.write('Error: especifique solo --archivo o --dir, no ambos simultaneamente.\n');
+        return 1;
+      }
+
+      const formatoExplicito = leerOpcion(argv, '--formato');
+      const formato = (formatoExplicito ?? (argv.includes('--markdown') ? 'markdown' : 'json')).toLowerCase();
+      if (!['json', 'markdown'].includes(formato)) {
+        process.stderr.write(`Error: formato no soportado "${formato}". Usa json o markdown.\n`);
+        return 1;
+      }
+
+      let exigirRollback = true;
+      if (argv.includes('--sin-exigir-rollback')) {
+        exigirRollback = false;
+      } else {
+        const idxRollback = argv.indexOf('--exigir-rollback');
+        if (idxRollback !== -1) {
+          const siguiente = argv[idxRollback + 1];
+          if (siguiente !== undefined && !siguiente.startsWith('--')) {
+            const norm = siguiente.trim().toLowerCase();
+            if (norm === 'false' || norm === '0' || norm === 'no') {
+              exigirRollback = false;
+            } else if (norm === 'true' || norm === '1' || norm === 'si') {
+              exigirRollback = true;
+            } else {
+              process.stderr.write(
+                `Error: valor invalido para --exigir-rollback: "${siguiente}". Usa true o false.\n`
+              );
+              return 1;
+            }
+          }
+        }
+      }
+
+      const leerListaCsv = (bandera) => {
+        const crudo = leerOpcion(argv, bandera);
+        return crudo
+          ? crudo
+              .split(',')
+              .map((item) => item.trim())
+              .filter(Boolean)
+          : [];
+      };
+
+      const reglasDesactivadas = leerListaCsv('--ignorar-reglas');
+      const directoriosIgnorados = leerListaCsv('--ignorar-dirs');
+
+      let opciones;
+      try {
+        const puntajeMinimo = leerNumeroOpcion(
+          argv,
+          '--puntaje-minimo',
+          leerNumeroOpcion(argv, '--min-puntaje', 80)
+        );
+        opciones = {
+          puntajeMinimo,
+          maxCriticas: leerNumeroOpcion(argv, '--max-criticas', 0),
+          maxAltas: leerNumeroOpcion(argv, '--max-altas', 0),
+          maxMedias: leerNumeroOpcion(argv, '--max-medias', Infinity),
+          maxBajas: leerNumeroOpcion(argv, '--max-bajas', Infinity),
+          maxTotal: leerNumeroOpcion(argv, '--max-total', Infinity),
+          exigirRollback,
+          reglasDesactivadas,
+          directoriosIgnorados,
+        };
+      } catch (err) {
+        process.stderr.write(`Error: ${err.message}\n`);
+        return 1;
+      }
+
+      let evaluacion;
+      try {
+        const entrada = rutaArchivo ? { archivo: rutaArchivo } : { directorio: rutaDir };
+        evaluacion = evaluarCompuertaMigraciones(entrada, opciones);
+      } catch (err) {
+        process.stderr.write(`Error: ${err.message}\n`);
+        return 1;
+      }
+
+      if (formato === 'markdown') {
+        process.stdout.write(`${formatearReporteMigracionesMarkdown(evaluacion)}\n`);
+      } else {
+        process.stdout.write(`${JSON.stringify(evaluacion, null, 2)}\n`);
+      }
+      return evaluacion.aprobada ? 0 : 1;
     }
 
     default:
