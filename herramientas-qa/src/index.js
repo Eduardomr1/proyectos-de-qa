@@ -160,6 +160,18 @@ export {
 } from './auditor-dependencias.js';
 
 export {
+  REGLAS_GRAPHQL,
+  ARGUMENTOS_PAGINACION_DEFECTO,
+  DIRECTIVAS_AUTORIZACION_DEFECTO,
+  parsearEsquemaGraphql,
+  auditarEsquemaGraphql,
+  auditarConsultaGraphql,
+  compararEsquemasGraphql,
+  evaluarCompuertaGraphql,
+  formatearReporteGraphqlMarkdown,
+} from './auditor-graphql.js';
+
+export {
   REGLAS_MIGRACIONES,
   auditarMigracion,
   auditarArchivoMigracion,

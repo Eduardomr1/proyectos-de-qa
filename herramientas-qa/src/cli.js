@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-import { readdirSync, readFileSync, statSync } from 'node:fs';
-import { basename, extname, join, resolve } from 'node:path';
+import { mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { basename, dirname, extname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   generarValoresLimiteTexto,
@@ -47,6 +47,10 @@ import {
   auditarDirectorioDependencias,
   evaluarCompuertaDependencias,
   formatearReporteDependenciasMarkdown,
+  auditarEsquemaGraphql,
+  auditarConsultaGraphql,
+  evaluarCompuertaGraphql,
+  formatearReporteGraphqlMarkdown,
 } from './index.js';
 
 function extraerDefinicionModelo(datos) {
@@ -145,6 +149,9 @@ Comandos disponibles:
 
   auditar-dependencias --ruta <dir|package.json> [--lockfile <package-lock.json>] [--puntaje-minimo N] [--licencias-prohibidas l1,l2] [--licencias-permitidas l1,l2] [--formato json|markdown] [--compuerta] [--max-criticas N] [--max-altas N] [--max-medias N] [--max-bajas N] [--max-total N] [--ignorar-reglas r1,r2]
       Audita dependencias y supply chain (DEP001-DEP006: scripts de ciclo de vida, rangos inseguros, integridad de lockfile, licencias SPDX, higiene del manifiesto y typosquatting) con compuerta CI opcional.
+
+  auditar-graphql [--esquema <schema.graphql>] [--esquema-base <base.graphql>] [--consulta <query.graphql>] [--profundidad-maxima N] [--max-aliases N] [--permitir-introspeccion] [--formato json|markdown] [--puntaje-minimo N] [--max-criticos N] [--max-altos N] [--salida <ruta>]
+      Audita contratos GraphQL SDL y seguridad de consultas (GQL-001 a GQL-007: paginacion, autorizacion, @deprecated, profundidad/aliases/ciclos, introspeccion, breaking changes y documentacion) con compuerta CI (codigos 0=aprobada, 1=rechazada, 2=error de uso/sintaxis).
 `;
   process.stdout.write(texto);
 }
@@ -970,6 +977,144 @@ export function ejecutarCli(argv = process.argv.slice(2)) {
         process.stdout.write(`${JSON.stringify(reporte, null, 2)}\n`);
       }
       return 0;
+    }
+
+    case 'auditar-graphql': {
+      const rutaEsquema = leerOpcion(argv, '--esquema');
+      const rutaEsquemaBase = leerOpcion(argv, '--esquema-base');
+      const rutaConsulta = leerOpcion(argv, '--consulta');
+      const rutaSalida = leerOpcion(argv, '--salida');
+
+      if (!rutaEsquema && !rutaConsulta) {
+        process.stderr.write(
+          'Error: se requiere especificar --esquema <archivo.graphql> y/o --consulta <consulta.graphql>.\n'
+        );
+        return 2;
+      }
+
+      if (rutaEsquemaBase && !rutaEsquema) {
+        process.stderr.write(
+          'Error: --esquema-base requiere especificar tambien --esquema <archivo.graphql>.\n'
+        );
+        return 2;
+      }
+
+      const formatoExplicito = leerOpcion(argv, '--formato');
+      const formato = (formatoExplicito ?? (argv.includes('--markdown') ? 'markdown' : 'json')).toLowerCase();
+      if (!['json', 'markdown'].includes(formato)) {
+        process.stderr.write(`Error: formato no soportado "${formato}". Usa json o markdown.\n`);
+        return 2;
+      }
+
+      const permitirIntrospeccion = argv.includes('--permitir-introspeccion');
+      const esquemaPublico = !argv.includes('--esquema-privado');
+      const ignorarReglasRaw = leerOpcion(argv, '--ignorar-reglas');
+      const reglasDesactivadas = ignorarReglasRaw
+        ? ignorarReglasRaw
+            .split(',')
+            .map((r) => r.trim())
+            .filter(Boolean)
+        : [];
+
+      let profundidadMaxima;
+      let maxAliases;
+      let umbrales;
+      try {
+        profundidadMaxima = leerNumeroOpcion(argv, '--profundidad-maxima', 6);
+        maxAliases = leerNumeroOpcion(argv, '--max-aliases', 10);
+        const puntajeMinimo = leerNumeroOpcion(
+          argv,
+          '--puntaje-minimo',
+          leerNumeroOpcion(argv, '--min-puntaje', 80)
+        );
+        const maxCriticos = leerNumeroOpcion(argv, '--max-criticos', 0);
+        const maxAltos = leerNumeroOpcion(argv, '--max-altos', 0);
+        const maxMedios = leerNumeroOpcion(argv, '--max-medios', Infinity);
+        const maxBajos = leerNumeroOpcion(argv, '--max-bajos', Infinity);
+        const maxBreakingChanges = leerNumeroOpcion(argv, '--max-breaking', 0);
+
+        if (!Number.isInteger(profundidadMaxima) || profundidadMaxima < 1) {
+          throw new RangeError(
+            `--profundidad-maxima debe ser un entero >= 1 (recibido: ${profundidadMaxima}).`
+          );
+        }
+        if (!Number.isInteger(maxAliases) || maxAliases < 0) {
+          throw new RangeError(`--max-aliases debe ser un entero >= 0 (recibido: ${maxAliases}).`);
+        }
+        if (puntajeMinimo < 0 || puntajeMinimo > 100) {
+          throw new RangeError(
+            `--puntaje-minimo debe estar entre 0 y 100 (recibido: ${puntajeMinimo}).`
+          );
+        }
+        if (maxCriticos < 0 || maxAltos < 0 || maxMedios < 0 || maxBajos < 0 || maxBreakingChanges < 0) {
+          throw new RangeError('Los umbrales maximos de hallazgos deben ser >= 0.');
+        }
+
+        umbrales = {
+          puntajeMinimo,
+          maxCriticos,
+          maxAltos,
+          maxMedios,
+          maxBajos,
+          maxBreakingChanges,
+        };
+      } catch (err) {
+        process.stderr.write(`Error: ${err.message}\n`);
+        return 2;
+      }
+
+      let resultado;
+      let compuerta;
+      try {
+        const contenidoConsulta = rutaConsulta ? readFileSync(resolve(rutaConsulta), 'utf8') : null;
+        if (rutaEsquema) {
+          const sdl = readFileSync(resolve(rutaEsquema), 'utf8');
+          const sdlBase = rutaEsquemaBase ? readFileSync(resolve(rutaEsquemaBase), 'utf8') : null;
+          resultado = auditarEsquemaGraphql(sdl, {
+            esquemaPublico,
+            reglasDesactivadas,
+            ...(sdlBase !== null ? { esquemaBase: sdlBase } : {}),
+            ...(contenidoConsulta !== null
+              ? {
+                  consulta: contenidoConsulta,
+                  profundidadMaxima,
+                  maxAliases,
+                  permitirIntrospeccion,
+                }
+              : {}),
+          });
+        } else {
+          resultado = auditarConsultaGraphql(contenidoConsulta, {
+            profundidadMaxima,
+            maxAliases,
+            permitirIntrospeccion,
+            reglasDesactivadas,
+          });
+        }
+        compuerta = evaluarCompuertaGraphql(resultado, umbrales);
+      } catch (err) {
+        process.stderr.write(`Error: ${err.message}\n`);
+        return 2;
+      }
+
+      const textoSalida =
+        formato === 'markdown'
+          ? `${formatearReporteGraphqlMarkdown(resultado, compuerta)}\n`
+          : `${JSON.stringify(compuerta, null, 2)}\n`;
+
+      if (rutaSalida) {
+        try {
+          const rutaAbsSalida = resolve(rutaSalida);
+          mkdirSync(dirname(rutaAbsSalida), { recursive: true });
+          writeFileSync(rutaAbsSalida, textoSalida, 'utf8');
+        } catch (err) {
+          process.stderr.write(`Error al escribir archivo de salida "${rutaSalida}": ${err.message}\n`);
+          return 2;
+        }
+      }
+
+      process.stdout.write(textoSalida);
+      return compuerta.aprobada ? 0 : 1;
     }
 
     default:
