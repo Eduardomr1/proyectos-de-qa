@@ -44,6 +44,9 @@ import {
   simularBackoffJitters,
   evaluarCompuertaResilienciaRed,
   formatearReporteResilienciaRedMarkdown,
+  auditarDirectorioDependencias,
+  evaluarCompuertaDependencias,
+  formatearReporteDependenciasMarkdown,
 } from './index.js';
 
 function extraerDefinicionModelo(datos) {
@@ -139,6 +142,9 @@ Comandos disponibles:
 
   auditar-resiliencia-red (--archivo <ruta> | --dir <directorio> | --simular-backoff) [--max-timeout-ms N] [--max-reintentos N] [--min-puntaje N] [--max-criticas N] [--max-altas N] [--max-medias N] [--max-bajas N] [--max-total N] [--ignorar-reglas r1,r2] [--ignorar-dirs d1,d2] [--intentos N] [--base-ms N] [--max-ms N] [--clientes N] [--semilla S] [--markdown]
       Audita resiliencia de red en clientes HTTP/politicas (timeouts, reintentos infinitos, backoff sin jitter, POST/PATCH no idempotentes, circuit-breaker/fallback) y/o simula backoff+jitter.
+
+  auditar-dependencias --ruta <dir|package.json> [--lockfile <package-lock.json>] [--puntaje-minimo N] [--licencias-prohibidas l1,l2] [--licencias-permitidas l1,l2] [--formato json|markdown] [--compuerta] [--max-criticas N] [--max-altas N] [--max-medias N] [--max-bajas N] [--max-total N] [--ignorar-reglas r1,r2]
+      Audita dependencias y supply chain (DEP001-DEP006: scripts de ciclo de vida, rangos inseguros, integridad de lockfile, licencias SPDX, higiene del manifiesto y typosquatting) con compuerta CI opcional.
 `;
   process.stdout.write(texto);
 }
@@ -873,6 +879,97 @@ export function ejecutarCli(argv = process.argv.slice(2)) {
         process.stdout.write(`${JSON.stringify(salida, null, 2)}\n`);
       }
       return evaluacion.aprobada ? 0 : 1;
+    }
+
+    case 'auditar-dependencias': {
+      const ruta = leerOpcion(argv, '--ruta');
+      if (!ruta) {
+        process.stderr.write('Error: se requiere especificar --ruta <directorio|package.json>.\n');
+        return 1;
+      }
+
+      const formatoExplicito = leerOpcion(argv, '--formato');
+      const formato = (formatoExplicito ?? (argv.includes('--markdown') ? 'markdown' : 'json')).toLowerCase();
+      if (!['json', 'markdown'].includes(formato)) {
+        process.stderr.write(`Error: formato no soportado "${formato}". Usa json o markdown.\n`);
+        return 1;
+      }
+
+      const leerListaCsv = (bandera) => {
+        const crudo = leerOpcion(argv, bandera);
+        return crudo
+          ? crudo
+              .split(',')
+              .map((item) => item.trim())
+              .filter(Boolean)
+          : [];
+      };
+
+      const rutaLockfile = leerOpcion(argv, '--lockfile');
+      const activarCompuerta = argv.includes('--compuerta');
+      const licenciasProhibidas = leerListaCsv('--licencias-prohibidas');
+      const licenciasPermitidas = leerListaCsv('--licencias-permitidas');
+      const reglasDesactivadas = leerListaCsv('--ignorar-reglas');
+
+      let opcionesCompuerta;
+      try {
+        const puntajeMinimo = leerNumeroOpcion(
+          argv,
+          '--puntaje-minimo',
+          leerNumeroOpcion(argv, '--min-puntaje', 80)
+        );
+        if (puntajeMinimo < 0 || puntajeMinimo > 100) {
+          throw new RangeError(`--puntaje-minimo debe estar entre 0 y 100 (recibido: ${puntajeMinimo}).`);
+        }
+        opcionesCompuerta = {
+          puntajeMinimo,
+          maxCriticas: leerNumeroOpcion(argv, '--max-criticas', 0),
+          maxAltas: leerNumeroOpcion(argv, '--max-altas', 0),
+          maxMedias: leerNumeroOpcion(argv, '--max-medias', Infinity),
+          maxBajas: leerNumeroOpcion(argv, '--max-bajas', Infinity),
+          maxTotal: leerNumeroOpcion(argv, '--max-total', Infinity),
+        };
+      } catch (err) {
+        process.stderr.write(`Error: ${err.message}\n`);
+        return 1;
+      }
+
+      let reporte;
+      try {
+        reporte = auditarDirectorioDependencias(ruta, {
+          ...(rutaLockfile ? { lockfile: rutaLockfile } : {}),
+          licenciasProhibidas,
+          licenciasPermitidas,
+          reglasDesactivadas,
+        });
+      } catch (err) {
+        process.stderr.write(`Error: ${err.message}\n`);
+        return 1;
+      }
+
+      if (activarCompuerta) {
+        let compuerta;
+        try {
+          compuerta = evaluarCompuertaDependencias(reporte, opcionesCompuerta);
+        } catch (err) {
+          process.stderr.write(`Error: ${err.message}\n`);
+          return 1;
+        }
+
+        if (formato === 'markdown') {
+          process.stdout.write(`${formatearReporteDependenciasMarkdown(reporte, compuerta)}\n`);
+        } else {
+          process.stdout.write(`${JSON.stringify(compuerta, null, 2)}\n`);
+        }
+        return compuerta.aprobada ? 0 : 1;
+      }
+
+      if (formato === 'markdown') {
+        process.stdout.write(`${formatearReporteDependenciasMarkdown(reporte)}\n`);
+      } else {
+        process.stdout.write(`${JSON.stringify(reporte, null, 2)}\n`);
+      }
+      return 0;
     }
 
     default:
