@@ -1,7 +1,7 @@
 {
   "name": "@eduardomr1/herramientas-qa",
   "version": "1.0.0",
-  "description": "Kit de ingenieria QA sin dependencias externas para Node.js 22: generacion determinista de valores limite (BVA/EP), diseno combinatorio Pairwise (IPO), validacion de contratos JSON Schema/HTTP, analisis de flakiness, auditoria OWASP API Top 10, accesibilidad WCAG 2.1 AA, cobertura LCOV, evaluacion de carga/latencia P95-P99 y Apdex, auditoria estatica de calidad de tests, auditoria de trazas HTTP HAR 1.2, auditoria OpenAPI 3.x, auditoria i18n de catalogos/ICU, auditoria de privacidad/PII/secretos, priorizador de regresion basado en riesgo con presupuesto CI y auditoria estatica de resiliencia de red con simulador backoff/jitter.",
+  "description": "Kit de ingenieria QA sin dependencias externas para Node.js 22: generacion determinista de valores limite (BVA/EP), diseno combinatorio Pairwise (IPO), validacion de contratos JSON Schema/HTTP, analisis de flakiness, auditoria OWASP API Top 10, accesibilidad WCAG 2.1 AA, cobertura LCOV, evaluacion de carga/latencia P95-P99 y Apdex, auditoria estatica de calidad de tests, auditoria de trazas HTTP HAR 1.2, auditoria OpenAPI 3.x, auditoria i18n de catalogos/ICU, auditoria de privacidad/PII/secretos, priorizador de regresion basado en riesgo con presupuesto CI, auditoria estatica de resiliencia de red con simulador backoff/jitter y auditoria de dependencias y supply chain (lockfile, lifecycle scripts, licencias SPDX y typosquatting).",
   "type": "module",
   "main": "./src/index.js",
   "bin": {
@@ -55,6 +55,12 @@
     "idempotency-key",
     "thundering-herd",
     "abort-signal",
+    "supply-chain",
+    "dependency-audit",
+    "lockfile-integrity",
+    "spdx-licenses",
+    "typosquatting",
+    "levenshtein",
     "playwright",
     "nodejs"
   ],
