@@ -158,3 +158,12 @@ export {
   evaluarCompuertaDependencias,
   formatearReporteDependenciasMarkdown,
 } from './auditor-dependencias.js';
+
+export {
+  REGLAS_MIGRACIONES,
+  auditarMigracion,
+  auditarArchivoMigracion,
+  auditarDirectorioMigraciones,
+  evaluarCompuertaMigraciones,
+  formatearReporteMigracionesMarkdown,
+} from './auditor-migraciones.js';
