@@ -179,3 +179,12 @@ export {
   evaluarCompuertaMigraciones,
   formatearReporteMigracionesMarkdown,
 } from './auditor-migraciones.js';
+
+export {
+  REGLAS_SQL_MIGRACIONES,
+  dividirSentenciasSql,
+  auditarSqlMigracion,
+  auditarDirectorioSql,
+  evaluarCompuertaSqlMigraciones,
+  formatearReporteSqlMigracionesMarkdown,
+} from './auditor-sql-migraciones.js';
