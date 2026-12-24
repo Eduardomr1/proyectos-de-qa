@@ -188,3 +188,13 @@ export {
   evaluarCompuertaSqlMigraciones,
   formatearReporteSqlMigracionesMarkdown,
 } from './auditor-sql-migraciones.js';
+
+export {
+  PILARES_AUDITORIA,
+  PILARES_DIRECTORIO_DEFECTO,
+  normalizarHallazgoSarif,
+  auditarProyectoIntegral,
+  generarReporteSarif,
+  evaluarCompuertaIntegral,
+  formatearReporteIntegralMarkdown,
+} from './auditor-integral.js';
