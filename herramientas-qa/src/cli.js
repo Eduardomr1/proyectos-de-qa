@@ -61,6 +61,10 @@ import {
   generarReporteSarif,
   evaluarCompuertaIntegral,
   formatearReporteIntegralMarkdown,
+  auditarWorkflowCi,
+  auditarDirectorioWorkflowsCi,
+  evaluarCompuertaWorkflowCi,
+  formatearReporteWorkflowCiMarkdown,
 } from './index.js';
 
 function extraerDefinicionModelo(datos) {
@@ -171,6 +175,9 @@ Comandos disponibles:
 
   auditar-integral [--ruta <dir> | --dir <dir>] [--pilares p1,p2] [--ignorar-reglas r1,r2] [--ignorar-dirs d1,d2] [--pilares-obligatorios p1,p2] [--puntaje-minimo N] [--max-criticos N] [--max-altos N] [--max-medios N] [--max-bajos N] [--max-total N] [--prefijar-regla] [--formato json|markdown|sarif] [--markdown] [--sarif] [--compuerta] [--salida <archivo>]
       Ejecuta auditoria multi-pilar unificada (tests, privacidad, resiliencia-red, dependencias, migraciones, sql-migraciones) con puntaje global ponderado, compuerta CI opcional y exportacion a SARIF 2.1.0.
+
+  auditar-ci (--archivo <workflow.yml> | --dir <directorio>) [--min-puntaje N] [--max-criticas N] [--max-altas N] [--max-medias N] [--markdown]
+      Audita workflows YAML de GitHub Actions (CI001-CI006: inyeccion en run:, actions sin SHA-1, pull_request_target, permissions, timeout-minutes y secretos) con compuerta CI.
 `;
   process.stdout.write(texto);
 }
@@ -1498,6 +1505,45 @@ export function ejecutarCli(argv = process.argv.slice(2)) {
         return compuerta.aprobada ? 0 : 1;
       }
       return 0;
+    }
+
+    case 'auditar-ci': {
+      const rutaArchivo = leerOpcion(argv, '--archivo');
+      const rutaDir = leerOpcion(argv, '--dir');
+      if (!rutaArchivo && !rutaDir) {
+        process.stderr.write('Error: se requiere especificar --archivo <workflow.yml> o --dir <directorio>.\n');
+        return 1;
+      }
+      if (rutaArchivo && rutaDir) {
+        process.stderr.write('Error: especifique solo --archivo o --dir, no ambos simultaneamente.\n');
+        return 1;
+      }
+
+      let opciones;
+      try {
+        opciones = {
+          minPuntaje: leerNumeroOpcion(argv, '--min-puntaje', 80),
+          maxCriticas: leerNumeroOpcion(argv, '--max-criticas', 0),
+          maxAltas: leerNumeroOpcion(argv, '--max-altas', 0),
+          maxMedias: leerNumeroOpcion(argv, '--max-medias', Infinity),
+        };
+      } catch (err) {
+        process.stderr.write(`Error: ${err.message}\n`);
+        return 1;
+      }
+
+      const formatoMarkdown = argv.includes('--markdown');
+      const reporte = rutaArchivo
+        ? auditarWorkflowCi(readFileSync(resolve(rutaArchivo), 'utf8'), rutaArchivo)
+        : auditarDirectorioWorkflowsCi(rutaDir);
+      const evaluacion = evaluarCompuertaWorkflowCi(reporte, opciones);
+
+      if (formatoMarkdown) {
+        process.stdout.write(`${formatearReporteWorkflowCiMarkdown(evaluacion)}\n`);
+      } else {
+        process.stdout.write(`${JSON.stringify(evaluacion, null, 2)}\n`);
+      }
+      return evaluacion.aprobada ? 0 : 1;
     }
 
     default:
