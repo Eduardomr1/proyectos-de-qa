@@ -27,6 +27,7 @@ Biblioteca modular y herramienta de línea de comandos (CLI) construida exclusiv
 18. **Auditor Estático de Migraciones SQL y Seguridad DDL (`SQL001`–`SQL007`):** Analizador léxico SQL sin dependencias consciente de comillas, identificadores escapados, bloques *dollar-quoted* (`$$...$$`) y comentarios (`--`, `/* ... */`) con detección de secciones `-- UP` / `-- DOWN` (`-- migrate:down`, `-- +goose Down`); audita operaciones destructivas irreversibles fuera de `DOWN` (`DROP TABLE`/`SCHEMA`/`DATABASE`, `TRUNCATE TABLE`, `DROP COLUMN`, `SQL001`), `ALTER TABLE ... ADD COLUMN ... NOT NULL` sin `DEFAULT` (`SQL002`), `CREATE [UNIQUE] INDEX` sin `CONCURRENTLY` configurable por motor (`postgres`/`mysql`/`sqlite`/`generico`, `SQL003`), cambios de tipo bloqueantes `ALTER COLUMN ... TYPE` / `MODIFY COLUMN` (`SQL004`), `UPDATE`/`DELETE FROM` sin `WHERE` de nivel superior (`SQL005`), múltiples sentencias DDL/DML fuera de `BEGIN`/`COMMIT`, ausencia de rollback (`requerirRollback`) y verificación secuencial de versiones en directorio (`verificarSecuencia`, `SQL006`), y credenciales en texto plano en DDL/DCL con redacción automática (`SQL007`), además de supresiones en línea (`-- qa-sql-ignore: SQL003`), puntaje `puntajeSql` (0–100), compuerta CI y reporte Markdown.
 19. **Auditor de Migraciones SQL/JS (`MIG001`–`MIG006`):** Auditoría de migraciones SQL y JavaScript (`exports.up` / `exports.down`) cubriendo DDL/DML destructivo irreversible (`MIG001`), bloqueos largos sin `CONCURRENTLY` o `NOT VALID` (`MIG002`), ausencia de sección rollback `-- down` / `down()` (`MIG003`), estrechamiento de tipos en `ALTER COLUMN` (`MIG004`), idempotencia y uso inválido de `CONCURRENTLY` en transacciones (`MIG005`), y colisiones de prefijos de versión / privilegios excesivos / credenciales embebidas (`MIG006`), con compuerta CI y reporte Markdown.
 20. **Orquestador Integral Multi-Pilar y Exportador SARIF 2.1.0 (`auditar-integral`):** Ejecuta en una sola pasada los pilares estáticos aplicables de un proyecto (`calidad-tests`, `privacidad`, `resiliencia-red`, `dependencias`, `migraciones`, `sql-migraciones`) más reportes externos opcionales (`graphql`, `openapi`, `i18n`, `trazas-http`), calcula un `puntajeGlobal` ponderado, evalúa una compuerta CI unificada (`evaluarCompuertaIntegral`) y exporta hallazgos normalizados con huellas deterministas SHA-256 al estándar **SARIF 2.1.0** (`application/sarif+json` compatible con GitHub Code Scanning).
+21. **Auditor de Workflows GitHub Actions y Seguridad CI/CD (`CI001`–`CI006`):** Parser YAML sin dependencias para `.github/workflows/*.yml`; detecta inyecciones de expresiones no confiables en `run:` (`CI001`), actions de terceros sin pinneo a SHA-1 de 40 hex (`CI002`), triggers `pull_request_target` con checkout del PR (`CI003`), permisos `write-all` o ausencia de `permissions:` (`CI004`), jobs sin `timeout-minutes` (`CI005`) y secretos en scripts o falta de `concurrency` en PRs (`CI006`), con puntaje `puntajeSeguridadCi` (0–100), compuerta CI y reporte Markdown.
 
 ---
 
@@ -55,6 +56,7 @@ flowchart TB
     Barrel --> Mig["auditor-migraciones.js<br/>Migraciones SQL/JS MIG001-MIG006<br/>Rollback, Locks & Gate CI"]
     Barrel --> Sql["auditor-sql-migraciones.js<br/>Lexer SQL + Reglas SQL001-SQL007<br/>DDL Locks, Rollback & Gate CI"]
     Barrel --> Int["auditor-integral.js<br/>Orquestador Multi-Pilar + SARIF 2.1.0<br/>Puntaje Ponderado & Gate CI"]
+    Barrel --> Ci["auditor-configuracion-ci.js<br/>Workflows GitHub Actions CI001-CI006<br/>SHA Pinning, Permisos & Gate CI"]
 ```
 
 > 📖 **Justificación arquitectónica:** Consulta [`docs/arquitectura/adr-001-contratos-y-datos-deterministas.md`](../docs/arquitectura/adr-001-contratos-y-datos-deterministas.md).
@@ -147,6 +149,9 @@ node src/cli.js auditar-sql --ruta ./migrations --motor postgres --requerir-roll
 
 # 22. Ejecutar auditoria integral multi-pilar con compuerta CI y exportar SARIF 2.1.0 para GitHub Code Scanning
 node src/cli.js auditar-integral --ruta . --compuerta --formato sarif --salida ./qa-results.sarif
+
+# 23. Auditar workflows GitHub Actions (CI001-CI006) con compuerta CI y reporte Markdown
+node src/cli.js auditar-ci --dir ./.github/workflows --min-puntaje 85 --markdown
 ```
 
 ---
@@ -367,6 +372,11 @@ const reporteIntegral = auditarProyectoIntegral('./mi-proyecto');
 const compuertaIntegral = evaluarCompuertaIntegral(reporteIntegral, { minPuntajeGlobal: 85 });
 const reporteSarif = generarReporteSarif(compuertaIntegral);
 const reporteIntegralMd = formatearReporteIntegralMarkdown(compuertaIntegral);
+
+// Auditoria de workflows GitHub Actions (CI001-CI006)
+const reporteCi = auditarDirectorioWorkflowsCi('./.github/workflows');
+const compuertaCi = evaluarCompuertaWorkflowCi(reporteCi, { minPuntaje: 85, maxCriticas: 0, maxAltas: 0 });
+const reporteCiMd = formatearReporteWorkflowCiMarkdown(compuertaCi);
 ```
 
 ---
@@ -395,4 +405,5 @@ const reporteIntegralMd = formatearReporteIntegralMarkdown(compuertaIntegral);
 | `tests/auditor-migraciones.test.js` | Catálogo `MIG001`–`MIG006`, detección de DDL destructivo, bloqueos sin `CONCURRENTLY`, ausencia de rollback `-- down`/`down()`, estrechamiento de tipos, colisiones de versión, compuerta CI y CLI `auditar-migraciones`. |
 | `tests/auditor-sql-migraciones.test.js` | Catálogo inmutable `SQL001`–`SQL007`, divisor léxico SQL consciente de comillas/comentarios/*dollar-quotes* y secciones `UP`/`DOWN`, operaciones destructivas, `ADD COLUMN NOT NULL` sin `DEFAULT`, `CREATE INDEX` sin `CONCURRENTLY` por motor, `ALTER/MODIFY COLUMN`, `UPDATE`/`DELETE` sin `WHERE`, transacciones/rollback, credenciales DDL redactadas, supresiones `qa-sql-ignore`, escaneo de directorio con secuencia de versiones, compuerta CI, reporte Markdown e integración CLI `auditar-sql`. |
 | `tests/auditor-integral.test.js` | Catálogo `PILARES_AUDITORIA`, normalización heterogénea de hallazgos y rutas Windows/POSIX, mapeo de severidad y huellas SHA-256 SARIF 2.1.0, orquestación multi-pilar en proyectos mixtos, integración de reportes externos (GraphQL), compuerta integral (`minPuntajeGlobal`, `pilaresObligatorios`, `puntajeMinimoPorPilar`) y formato Markdown. |
-| `tests/cli.test.js` | Pruebas de integración en subproceso real (`execFileSync`) verificando salida JSON/CSV/Markdown/SARIF y códigos de salida POSIX (`0` aprobado / `1` bloqueado) para todos los subcomandos, incluyendo `auditar-a11y`, `calcular-contraste`, `auditar-cobertura`, `matriz-pairwise`, `auditar-pares`, `evaluar-rendimiento`, `auditar-tests`, `auditar-har`, `auditar-openapi`, `auditar-i18n`, `auditar-privacidad`, `priorizar-regresion`, `auditar-resiliencia-red`, `auditar-migraciones` y `auditar-integral`. |
+| `tests/auditor-configuracion-ci.test.js` | Catálogo `REGLAS_CI_WORKFLOW` (`CI001`–`CI006`), parser YAML sin dependencias para workflows GitHub Actions, inyección en `run:`, actions sin SHA-1 de 40 hex, `pull_request_target` con checkout del PR, permisos `write-all`/ausentes, jobs sin `timeout-minutes`, secretos/concurrency, escaneo de directorio, compuerta CI y reporte Markdown. |
+| `tests/cli.test.js` | Pruebas de integración en subproceso real (`execFileSync`) verificando salida JSON/CSV/Markdown/SARIF y códigos de salida POSIX (`0` aprobado / `1` bloqueado) para todos los subcomandos, incluyendo `auditar-a11y`, `calcular-contraste`, `auditar-cobertura`, `matriz-pairwise`, `auditar-pares`, `evaluar-rendimiento`, `auditar-tests`, `auditar-har`, `auditar-openapi`, `auditar-i18n`, `auditar-privacidad`, `priorizar-regresion`, `auditar-resiliencia-red`, `auditar-migraciones`, `auditar-integral` y `auditar-ci`. |

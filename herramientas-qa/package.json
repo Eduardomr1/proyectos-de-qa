@@ -1,7 +1,7 @@
 {
   "name": "@eduardomr1/herramientas-qa",
   "version": "1.0.0",
-  "description": "Kit de ingenieria QA sin dependencias externas para Node.js 22: generacion determinista de valores limite (BVA/EP), diseno combinatorio Pairwise (IPO), validacion de contratos JSON Schema/HTTP, analisis de flakiness, auditoria OWASP API Top 10, accesibilidad WCAG 2.1 AA, cobertura LCOV, evaluacion de carga/latencia P95-P99 y Apdex, auditoria estatica de calidad de tests, auditoria de trazas HTTP HAR 1.2, auditoria OpenAPI 3.x, auditoria i18n de catalogos/ICU, auditoria de privacidad/PII/secretos, priorizador de regresion basado en riesgo con presupuesto CI, auditoria estatica de resiliencia de red con simulador backoff/jitter, auditoria de dependencias y supply chain (lockfile, lifecycle scripts, licencias SPDX y typosquatting), auditoria de contratos GraphQL SDL, seguridad de consultas y breaking changes, auditoria de migraciones SQL/JS (MIG001-MIG006), auditoria estatica de migraciones SQL y seguridad DDL (SQL001-SQL007), y orquestador integral multi-pilar con exportacion SARIF 2.1.0.",
+  "description": "Kit de ingenieria QA sin dependencias externas para Node.js 22: generacion determinista de valores limite (BVA/EP), diseno combinatorio Pairwise (IPO), validacion de contratos JSON Schema/HTTP, analisis de flakiness, auditoria OWASP API Top 10, accesibilidad WCAG 2.1 AA, cobertura LCOV, evaluacion de carga/latencia P95-P99 y Apdex, auditoria estatica de calidad de tests, auditoria de trazas HTTP HAR 1.2, auditoria OpenAPI 3.x, auditoria i18n de catalogos/ICU, auditoria de privacidad/PII/secretos, priorizador de regresion basado en riesgo con presupuesto CI, auditoria estatica de resiliencia de red con simulador backoff/jitter, auditoria de dependencias y supply chain (lockfile, lifecycle scripts, licencias SPDX y typosquatting), auditoria de contratos GraphQL SDL, seguridad de consultas y breaking changes, auditoria de migraciones SQL/JS (MIG001-MIG006), auditoria estatica de migraciones SQL y seguridad DDL (SQL001-SQL007), auditoria de workflows GitHub Actions (CI001-CI006) y orquestador integral multi-pilar con exportacion SARIF 2.1.0.",
   "type": "module",
   "main": "./src/index.js",
   "bin": {
@@ -72,6 +72,8 @@
     "database-migrations",
     "postgresql",
     "zero-downtime",
+    "github-actions",
+    "ci-security",
     "sarif",
     "code-scanning",
     "playwright",
