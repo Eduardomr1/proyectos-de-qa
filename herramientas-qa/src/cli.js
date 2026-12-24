@@ -57,6 +57,10 @@ import {
   auditarDirectorioSql,
   evaluarCompuertaSqlMigraciones,
   formatearReporteSqlMigracionesMarkdown,
+  auditarProyectoIntegral,
+  generarReporteSarif,
+  evaluarCompuertaIntegral,
+  formatearReporteIntegralMarkdown,
 } from './index.js';
 
 function extraerDefinicionModelo(datos) {
@@ -164,6 +168,9 @@ Comandos disponibles:
 
   auditar-sql (--ruta <dir|archivo.sql> | --archivo <archivo.sql>) [--motor postgres|mysql|sqlite|generico] [--requerir-rollback] [--verificar-secuencia] [--puntaje-minimo N] [--max-criticos N] [--max-altos N] [--severidad-maxima ninguna|baja|media|alta|critica] [--ignorar-reglas r1,r2] [--formato json|markdown] [--compuerta]
       Audita migraciones SQL y seguridad DDL (SQL001-SQL007: operaciones destructivas, ADD COLUMN NOT NULL sin DEFAULT, CREATE INDEX sin CONCURRENTLY, ALTER/MODIFY COLUMN bloqueante, UPDATE/DELETE sin WHERE, transacciones/rollback y credenciales literales) con compuerta CI opcional.
+
+  auditar-integral [--ruta <dir> | --dir <dir>] [--pilares p1,p2] [--ignorar-reglas r1,r2] [--ignorar-dirs d1,d2] [--pilares-obligatorios p1,p2] [--puntaje-minimo N] [--max-criticos N] [--max-altos N] [--max-medios N] [--max-bajos N] [--max-total N] [--prefijar-regla] [--formato json|markdown|sarif] [--markdown] [--sarif] [--compuerta] [--salida <archivo>]
+      Ejecuta auditoria multi-pilar unificada (tests, privacidad, resiliencia-red, dependencias, migraciones, sql-migraciones) con puntaje global ponderado, compuerta CI opcional y exportacion a SARIF 2.1.0.
 `;
   process.stdout.write(texto);
 }
@@ -1352,6 +1359,143 @@ export function ejecutarCli(argv = process.argv.slice(2)) {
         process.stdout.write(`${formatearReporteSqlMigracionesMarkdown(reporte)}\n`);
       } else {
         process.stdout.write(`${JSON.stringify(reporte, null, 2)}\n`);
+      }
+      return 0;
+    }
+
+    case 'auditar-integral': {
+      const rutaDir = leerOpcion(argv, '--ruta', leerOpcion(argv, '--dir', '.'));
+      const formatoExplicito = leerOpcion(argv, '--formato');
+      const formato = (
+        formatoExplicito ??
+        (argv.includes('--sarif') ? 'sarif' : argv.includes('--markdown') ? 'markdown' : 'json')
+      ).toLowerCase();
+
+      if (!['json', 'markdown', 'sarif'].includes(formato)) {
+        process.stderr.write(
+          `Error: formato no soportado "${formato}". Usa json, markdown o sarif.\n`
+        );
+        return 1;
+      }
+
+      const pilaresRaw = leerOpcion(argv, '--pilares');
+      const pilares = pilaresRaw
+        ? pilaresRaw
+            .split(',')
+            .map((s) => s.trim())
+            .filter(Boolean)
+        : undefined;
+
+      const ignorarReglasRaw = leerOpcion(argv, '--ignorar-reglas');
+      const reglasDesactivadas = ignorarReglasRaw
+        ? ignorarReglasRaw
+            .split(',')
+            .map((s) => s.trim())
+            .filter(Boolean)
+        : [];
+
+      const ignorarDirsRaw = leerOpcion(argv, '--ignorar-dirs');
+      const directoriosIgnorados = ignorarDirsRaw
+        ? ignorarDirsRaw
+            .split(',')
+            .map((s) => s.trim())
+            .filter(Boolean)
+        : [];
+
+      const pilaresObligatoriosRaw = leerOpcion(argv, '--pilares-obligatorios');
+      const pilaresObligatorios = pilaresObligatoriosRaw
+        ? pilaresObligatoriosRaw
+            .split(',')
+            .map((s) => s.trim())
+            .filter(Boolean)
+        : [];
+
+      const activarCompuerta = argv.includes('--compuerta');
+      const prefijarRegla = argv.includes('--prefijar-regla');
+      const rutaSalida = leerOpcion(argv, '--salida');
+
+      let opcionesCompuerta;
+      try {
+        const minPuntajeGlobal = leerNumeroOpcion(
+          argv,
+          '--puntaje-minimo',
+          leerNumeroOpcion(argv, '--min-puntaje', 80)
+        );
+        if (minPuntajeGlobal < 0 || minPuntajeGlobal > 100) {
+          throw new RangeError(
+            `--puntaje-minimo debe estar entre 0 y 100 (recibido: ${minPuntajeGlobal}).`
+          );
+        }
+        opcionesCompuerta = {
+          minPuntajeGlobal,
+          maxCriticas: leerNumeroOpcion(
+            argv,
+            '--max-criticos',
+            leerNumeroOpcion(argv, '--max-criticas', 0)
+          ),
+          maxAltas: leerNumeroOpcion(
+            argv,
+            '--max-altos',
+            leerNumeroOpcion(argv, '--max-altas', 0)
+          ),
+          maxMedias: leerNumeroOpcion(
+            argv,
+            '--max-medios',
+            leerNumeroOpcion(argv, '--max-medias', Infinity)
+          ),
+          maxBajas: leerNumeroOpcion(
+            argv,
+            '--max-bajos',
+            leerNumeroOpcion(argv, '--max-bajas', Infinity)
+          ),
+          maxTotal: leerNumeroOpcion(argv, '--max-total', Infinity),
+          pilaresObligatorios,
+        };
+      } catch (err) {
+        process.stderr.write(`Error: ${err.message}\n`);
+        return 1;
+      }
+
+      let reporte;
+      let compuerta = null;
+      try {
+        reporte = auditarProyectoIntegral(rutaDir, {
+          ...(pilares !== undefined ? { pilares } : {}),
+          reglasDesactivadas,
+          directoriosIgnorados,
+        });
+        if (activarCompuerta) {
+          compuerta = evaluarCompuertaIntegral(reporte, opcionesCompuerta);
+        }
+      } catch (err) {
+        process.stderr.write(`Error: ${err.message}\n`);
+        return 1;
+      }
+
+      let textoSalida;
+      if (formato === 'sarif') {
+        const sarif = generarReporteSarif(reporte, { prefijarRegla });
+        textoSalida = `${JSON.stringify(sarif, null, 2)}\n`;
+      } else if (formato === 'markdown') {
+        textoSalida = `${formatearReporteIntegralMarkdown(compuerta ?? reporte)}\n`;
+      } else {
+        textoSalida = `${JSON.stringify(compuerta ?? reporte, null, 2)}\n`;
+      }
+
+      if (rutaSalida) {
+        try {
+          const rutaAbsSalida = resolve(rutaSalida);
+          mkdirSync(dirname(rutaAbsSalida), { recursive: true });
+          writeFileSync(rutaAbsSalida, textoSalida, 'utf8');
+        } catch (err) {
+          process.stderr.write(`Error al escribir archivo de salida "${rutaSalida}": ${err.message}\n`);
+          return 1;
+        }
+      }
+
+      process.stdout.write(textoSalida);
+      if (compuerta) {
+        return compuerta.aprobada ? 0 : 1;
       }
       return 0;
     }
