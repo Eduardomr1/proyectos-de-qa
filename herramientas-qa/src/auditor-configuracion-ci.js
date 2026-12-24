@@ -314,4 +314,229 @@ export function parsearWorkflowYaml(contenido) {
   };
 }
 
+const ORDEN_SEVERIDAD = Object.freeze({ critica: 0, alta: 1, media: 2, baja: 3 });
+
+function crearHallazgoCi(reglaId, archivo, linea, detalle, extra = {}) {
+  const regla = REGLAS_CI_WORKFLOW[reglaId];
+  return {
+    regla: regla.id,
+    codigo: regla.codigo,
+    severidad: regla.severidad,
+    penalizacion: regla.penalizacion,
+    archivo,
+    linea,
+    detalle,
+    sugerencia: regla.sugerencia,
+    ...extra,
+  };
+}
+
+function esActionTercerosSinSha(uses) {
+  if (typeof uses !== 'string') return false;
+  const limpio = uses.trim();
+  if (!limpio || limpio.startsWith('./') || limpio.startsWith('docker://')) {
+    return false;
+  }
+  const arroba = limpio.lastIndexOf('@');
+  if (arroba === -1) return true;
+  const ref = limpio.slice(arroba + 1).trim();
+  return !REGEX_SHA_40.test(ref);
+}
+
+/**
+ * Audita un archivo YAML de GitHub Actions contra las reglas CI001–CI006.
+ */
+export function auditarWorkflowCi(contenido, archivo = 'workflow.yml') {
+  const parsed = parsearWorkflowYaml(contenido);
+  const hallazgos = [];
+  const esPullRequestTarget = parsed.triggers.includes('pull_request_target');
+  const esPullRequest = parsed.triggers.includes('pull_request') || esPullRequestTarget;
+
+  if (parsed.permissionsGlobalWriteAll) {
+    hallazgos.push(
+      crearHallazgoCi(
+        'CI004',
+        archivo,
+        parsed.lineaPermissionsGlobal,
+        'Workflow declara `permissions: write-all`, otorgando permisos máximos al GITHUB_TOKEN.',
+      ),
+    );
+  } else if (!parsed.tienePermissionsGlobal) {
+    const todosJobsConPermisos = parsed.jobs.length > 0 && parsed.jobs.every((j) => j.tienePermissions);
+    if (!todosJobsConPermisos) {
+      hallazgos.push(
+        crearHallazgoCi(
+          'CI004',
+          archivo,
+          1,
+          'Workflow sin bloque explícito `permissions:` de mínimo privilegio.',
+        ),
+      );
+    }
+  }
+
+  if (esPullRequest && !parsed.tieneConcurrency) {
+    hallazgos.push(
+      crearHallazgoCi(
+        'CI006',
+        archivo,
+        1,
+        'Workflow activado por pull request sin `concurrency` (`cancel-in-progress: true`).',
+      ),
+    );
+  }
+
+  for (const job of parsed.jobs) {
+    if (job.permissionsWriteAll) {
+      hallazgos.push(
+        crearHallazgoCi(
+          'CI004',
+          archivo,
+          job.linea,
+          `El job "${job.id}" declara \`permissions: write-all\`.`,
+          { job: job.id },
+        ),
+      );
+    }
+
+    if (!job.tieneTimeout) {
+      hallazgos.push(
+        crearHallazgoCi(
+          'CI005',
+          archivo,
+          job.linea,
+          `El job "${job.id}" no define \`timeout-minutes\`.`,
+          { job: job.id },
+        ),
+      );
+    }
+
+    for (const step of job.steps) {
+      if (step.uses) {
+        if (esActionTercerosSinSha(step.uses)) {
+          hallazgos.push(
+            crearHallazgoCi(
+              'CI002',
+              archivo,
+              step.usesLinea,
+              `Action "${step.uses}" en job "${job.id}" no está fijada a un SHA-1 completo de 40 caracteres.`,
+              { job: job.id, uses: step.uses },
+            ),
+          );
+        }
+
+        if (esPullRequestTarget && /^actions\/checkout@/i.test(step.uses)) {
+          const checkoutHeadPr = step.withLines.find((w) =>
+            /ref\s*:.*github\.event\.pull_request\.head\.(?:ref|sha)/i.test(w.texto),
+          );
+          if (checkoutHeadPr) {
+            hallazgos.push(
+              crearHallazgoCi(
+                'CI003',
+                archivo,
+                checkoutHeadPr.linea,
+                `Checkout de código del PR (${checkoutHeadPr.texto}) dentro de workflow \`pull_request_target\`.`,
+                { job: job.id },
+              ),
+            );
+          }
+        }
+      }
+
+      for (const runBlock of step.runBlocks) {
+        REGEX_EXPRESION_GHA.lastIndex = 0;
+        let match;
+        while ((match = REGEX_EXPRESION_GHA.exec(runBlock.texto)) !== null) {
+          const expr = match[1];
+          if (CONTEXTOS_NO_CONFIABLES.some((rx) => rx.test(expr))) {
+            hallazgos.push(
+              crearHallazgoCi(
+                'CI001',
+                archivo,
+                runBlock.linea,
+                `Expresión no confiable \`\${{ ${expr} }}\` interpolada directamente en \`run:\` del job "${job.id}".`,
+                { job: job.id, expresion: expr },
+              ),
+            );
+          }
+          if (/secrets\.[A-Za-z0-9_]+/i.test(expr)) {
+            hallazgos.push(
+              crearHallazgoCi(
+                'CI006',
+                archivo,
+                runBlock.linea,
+                `Secreto \`\${{ ${expr} }}\` interpolado directamente en script \`run:\` del job "${job.id}".`,
+                { job: job.id, expresion: expr },
+              ),
+            );
+          }
+        }
+      }
+    }
+  }
+
+  hallazgos.sort(
+    (a, b) =>
+      ORDEN_SEVERIDAD[a.severidad] - ORDEN_SEVERIDAD[b.severidad] ||
+      a.linea - b.linea ||
+      a.regla.localeCompare(b.regla),
+  );
+
+  const conteoPorSeveridad = { critica: 0, alta: 0, media: 0, baja: 0 };
+  let penalizacion = 0;
+  for (const h of hallazgos) {
+    conteoPorSeveridad[h.severidad] += 1;
+    penalizacion += h.penalizacion;
+  }
+
+  return {
+    archivo,
+    triggers: parsed.triggers,
+    totalJobs: parsed.jobs.length,
+    totalHallazgos: hallazgos.length,
+    conteoPorSeveridad,
+    puntajeSeguridadCi: Math.max(0, 100 - penalizacion),
+    hallazgos,
+  };
+}
+
+/**
+ * Audita todos los archivos `.yml` / `.yaml` dentro de un directorio de workflows.
+ */
+export function auditarDirectorioWorkflowsCi(rutaDir) {
+  const dirAbs = resolve(rutaDir);
+  if (!existsSync(dirAbs) || !statSync(dirAbs).isDirectory()) {
+    throw new TypeError(`La ruta "${rutaDir}" no es un directorio válido.`);
+  }
+
+  const archivos = readdirSync(dirAbs)
+    .filter((nombre) => /\.(?:yml|yaml)$/i.test(nombre))
+    .sort()
+    .map((nombre) => join(dirAbs, nombre));
+
+  const reportes = archivos.map((ruta) => auditarWorkflowCi(readFileSync(ruta, 'utf8'), ruta));
+  const hallazgos = reportes.flatMap((r) => r.hallazgos);
+  const conteoPorSeveridad = { critica: 0, alta: 0, media: 0, baja: 0 };
+  for (const h of hallazgos) {
+    conteoPorSeveridad[h.severidad] += 1;
+  }
+
+  const puntajePromedio =
+    reportes.length === 0
+      ? 100
+      : Math.round(
+          (reportes.reduce((acc, r) => acc + r.puntajeSeguridadCi, 0) / reportes.length) * 100,
+        ) / 100;
+
+  return {
+    directorio: dirAbs,
+    totalWorkflows: reportes.length,
+    totalHallazgos: hallazgos.length,
+    conteoPorSeveridad,
+    puntajeSeguridadCi: puntajePromedio,
+    workflows: reportes,
+    hallazgos,
+  };
+}
+
 export { CONTEXTOS_NO_CONFIABLES, REGEX_SHA_40, REGEX_EXPRESION_GHA };
