@@ -213,7 +213,7 @@ export function parsearWorkflowYaml(contenido) {
     }
 
     if (seccionRaiz === 'on') {
-      if (indent <= 4) {
+      if (indent === 2) {
         const matchTrigger = trimmed.match(/^-?\s*([a-zA-Z_][a-zA-Z0-9_-]*)\s*(?::|$)/);
         if (matchTrigger) {
           triggers.add(matchTrigger[1]);

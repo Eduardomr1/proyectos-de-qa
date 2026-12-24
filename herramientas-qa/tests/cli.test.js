@@ -1487,4 +1487,66 @@ describe('cli · Integracion de linea de comandos herramientas-qa', () => {
       rmSync(dirTemporal, { recursive: true, force: true });
     }
   });
+
+  it('ejecuta auditar-ci sobre archivo y directorio en JSON y Markdown', () => {
+    const dirTemporal = mkdtempSync(join(tmpdir(), 'herramientas-qa-cli-ci-'));
+    try {
+      const wfSeguro = join(dirTemporal, 'seguro.yml');
+      const wfInseguro = join(dirTemporal, 'inseguro.yml');
+
+      writeFileSync(
+        wfSeguro,
+        [
+          'on:',
+          '  pull_request:',
+          '    branches: [main]',
+          'permissions:',
+          '  contents: read',
+          'concurrency:',
+          '  group: ci',
+          '  cancel-in-progress: true',
+          'jobs:',
+          '  test:',
+          '    runs-on: ubuntu-latest',
+          '    timeout-minutes: 10',
+          '    steps:',
+          '      - uses: actions/checkout@b4ffde65f46336ab88eb53be808477a3936bae11',
+          '      - run: npm test',
+        ].join('\n'),
+        'utf8'
+      );
+
+      writeFileSync(
+        wfInseguro,
+        [
+          'on: pull_request_target',
+          'permissions: write-all',
+          'jobs:',
+          '  vuln:',
+          '    runs-on: ubuntu-latest',
+          '    steps:',
+          '      - uses: actions/checkout@v4',
+          '      - run: echo "${{ github.event.issue.title }}"',
+        ].join('\n'),
+        'utf8'
+      );
+
+      const okRes = correrCli(['auditar-ci', '--archivo', wfSeguro]);
+      assert.equal(okRes.status, 0);
+      const parsedOk = JSON.parse(okRes.stdout);
+      assert.equal(parsedOk.aprobada, true);
+      assert.equal(parsedOk.reporte.puntajeSeguridadCi, 100);
+
+      const failRes = correrCli(['auditar-ci', '--dir', dirTemporal, '--markdown']);
+      assert.equal(failRes.status, 1);
+      assert.match(failRes.stdout, /Auditoría de Seguridad CI\/CD .* — RECHAZADA/);
+      assert.match(failRes.stdout, /CI001/);
+
+      const sinArgs = correrCli(['auditar-ci']);
+      assert.equal(sinArgs.status, 1);
+      assert.match(sinArgs.stderr, /--archivo/);
+    } finally {
+      rmSync(dirTemporal, { recursive: true, force: true });
+    }
+  });
 });
