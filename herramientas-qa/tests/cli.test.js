@@ -1,7 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -1398,6 +1398,91 @@ describe('cli · Integracion de linea de comandos herramientas-qa', () => {
       ]);
       assert.equal(puntajeInvalido.status, 1);
       assert.match(puntajeInvalido.stderr, /Valor numérico inválido/);
+    } finally {
+      rmSync(dirTemporal, { recursive: true, force: true });
+    }
+  });
+
+  it('ejecuta auditar-integral en formatos JSON, Markdown y SARIF 2.1.0 con --salida y compuerta CI', () => {
+    const dirTemporal = mkdtempSync(join(tmpdir(), 'herramientas-qa-integral-cli-'));
+    try {
+      mkdirSync(join(dirTemporal, 'src'), { recursive: true });
+      mkdirSync(join(dirTemporal, 'tests'), { recursive: true });
+
+      writeFileSync(
+        join(dirTemporal, 'package.json'),
+        JSON.stringify(
+          {
+            name: 'app-integral',
+            version: '1.0.0',
+            license: 'MIT',
+            engines: { node: '>=22.0.0' },
+          },
+          null,
+          2
+        ),
+        'utf8'
+      );
+      writeFileSync(join(dirTemporal, 'src', 'utils.js'), 'export const doble = (n) => n * 2;\n', 'utf8');
+      writeFileSync(
+        join(dirTemporal, 'tests', 'utils.test.js'),
+        `
+          import { describe, it } from 'node:test';
+          import assert from 'node:assert/strict';
+          describe('utils', () => {
+            it('duplica un numero', () => {
+              const doble = (n) => n * 2;
+              assert.equal(doble(3), 6);
+            });
+          });
+        `,
+        'utf8'
+      );
+
+      // 1. Proyecto limpio aprueba compuerta con codigo 0 y exporta SARIF 2.1.0 a archivo
+      const rutaSarif = join(dirTemporal, 'out', 'qa.sarif');
+      const okSarif = correrCli([
+        'auditar-integral',
+        '--ruta',
+        dirTemporal,
+        '--compuerta',
+        '--sarif',
+        '--salida',
+        rutaSarif,
+      ]);
+      assert.equal(okSarif.status, 0);
+      const sarifParsed = JSON.parse(okSarif.stdout);
+      assert.equal(sarifParsed.version, '2.1.0');
+      assert.equal(sarifParsed.runs.length, 1);
+      const sarifArchivo = JSON.parse(readFileSync(rutaSarif, 'utf8'));
+      assert.equal(sarifArchivo.version, '2.1.0');
+
+      // 2. Proyecto con secreto bloquea compuerta con codigo 1 y genera Markdown
+      writeFileSync(
+        join(dirTemporal, 'src', 'config.js'),
+        "export const clave = 'ghp_123456789012345678901234567890123456';\n",
+        'utf8'
+      );
+      const failMd = correrCli([
+        'auditar-integral',
+        '--ruta',
+        dirTemporal,
+        '--compuerta',
+        '--markdown',
+      ]);
+      assert.equal(failMd.status, 1);
+      assert.match(failMd.stdout, /Compuerta Integral QA: RECHAZADA/);
+
+      // 3. Formato invalido devuelve codigo 1
+      const badFormat = correrCli([
+        'auditar-integral',
+        '--ruta',
+        dirTemporal,
+        '--formato',
+        'xml',
+      ]);
+      assert.equal(badFormat.status, 1);
+      assert.match(badFormat.stderr, /formato no soportado/i);
     } finally {
       rmSync(dirTemporal, { recursive: true, force: true });
     }

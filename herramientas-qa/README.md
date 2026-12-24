@@ -5,7 +5,7 @@
 [![Dependencies](https://img.shields.io/badge/Dependencies-0%20(Zero%20Supply--Chain%20Risk)-059669)](#)
 [![Test Runner](https://img.shields.io/badge/Runner-node%3Atest%20(100%25%20Pass)-2563eb)](#)
 
-Biblioteca modular y herramienta de línea de comandos (CLI) construida exclusivamente sobre APIs nativas de **Node.js 22** (`node:crypto`, `node:test`, `node:assert/strict`, `node:fs`) con **cero dependencias externas**, diseñada para estandarizar dieciocho pilares críticos de automatización QA e Ingeniería de Confiabilidad:
+Biblioteca modular y herramienta de línea de comandos (CLI) construida exclusivamente sobre APIs nativas de **Node.js 22** (`node:crypto`, `node:test`, `node:assert/strict`, `node:fs`) con **cero dependencias externas**, diseñada para estandarizar veinte pilares críticos de automatización QA e Ingeniería de Confiabilidad:
 
 1. **Generación Determinista de Datos y Análisis de Valores Límite (BVA / EP):** Semillas reproducibles mediante `SHA-256` + `Mulberry32` para replicar fallos de CI exactamente iguales en entorno local, junto con fronteras numéricas IEEE-754 (`-0`, `0.1+0.2`, `MAX_SAFE_INTEGER`), vectores de entrada hostil sanitizados para regresión (*fuzzing* inocuo) y límites de calendario/zona horaria (años bisiestos y desfases `America/Mazatlan` vs UTC).
 2. **Validación Estricta de Contratos JSON Schema & Presupuestos HTTP SLA:** Detección temprana de deriva de tipos (`0`/`1` frente a `boolean` como en `BUG-006`), propiedades filtradas no documentadas (`additionalProperties: false`) y violaciones de latencia.
@@ -25,6 +25,8 @@ Biblioteca modular y herramienta de línea de comandos (CLI) construida exclusiv
 16. **Auditor de Dependencias y Supply Chain (`DEP001`–`DEP006`):** Auditoría sin dependencias de `package.json` y `package-lock.json` (v1/v2/v3) cubriendo scripts de ciclo de vida riesgosos (`preinstall`/`install`/`postinstall`/`prepare` con `curl|wget | sh`, `eval`, `base64`, `powershell`, exfiltración de `process.env`) y hooks `hasInstallScript` en el lockfile (`DEP001`); rangos de versión no deterministas (`*`, `latest`, `>=` sin techo, `x`), URLs `http://`/`git+http://` y repos Git sin commit SHA fijado (`DEP002`); integridad del lockfile (`integrity` faltante, `sha1-`, `resolved` por `http://`, desincronización semver contra `package.json`, `DEP003`); política de licencias SPDX (`licenciasProhibidas`, `licenciasPermitidas`, licencia ausente/`UNLICENSED`, `DEP004`); higiene del manifiesto (duplicados entre `dependencies`/`devDependencies` y ausencia de `engines`, `DEP005`); y detección de posible *typosquatting* mediante distancia de Levenshtein = 1 contra paquetes populares del ecosistema Node (`DEP006`), con puntaje `puntajeDependencias` (0–100), compuerta CI y reporte Markdown.
 17. **Auditor de Contratos GraphQL SDL y Seguridad de Consultas (`GQL-001`–`GQL-007`):** Lexer y parser ligero sin dependencias para esquemas GraphQL SDL (`type`, `input`, `enum`, `interface`, `union`, `scalar`, `schema`, `extend`, directivas y descripciones `"""..."""`) y documentos de consulta; audita campos de lista sin paginación (`first`/`limit`/`take`/`pageSize`/`after`, `GQL-001`), mutaciones y campos sensibles (`password`, `token`, `secret`, `ssn`, `creditCard`, `admin*`, `delete*`) sin directivas de autorización (`@auth`/`@requiresRole`/`@hasScope`/`@authenticated`, `GQL-002`), `@deprecated` sin `reason` explícito (`GQL-003`), profundidad excesiva de consultas, abuso de aliases (*alias batching*) y fragmentos recursivos cíclicos (`GQL-004`), introspección en producción (`__schema`/`__type`, `GQL-005`), detector determinista de cambios destructivos (*breaking changes*) entre esquema SDL base y candidato (`GQL-006`) y documentación pública (`GQL-007`), con puntaje `puntajeGraphql` (0–100), compuerta CI bloqueante (`0`/`1`/`2`) y reporte Markdown.
 18. **Auditor Estático de Migraciones SQL y Seguridad DDL (`SQL001`–`SQL007`):** Analizador léxico SQL sin dependencias consciente de comillas, identificadores escapados, bloques *dollar-quoted* (`$$...$$`) y comentarios (`--`, `/* ... */`) con detección de secciones `-- UP` / `-- DOWN` (`-- migrate:down`, `-- +goose Down`); audita operaciones destructivas irreversibles fuera de `DOWN` (`DROP TABLE`/`SCHEMA`/`DATABASE`, `TRUNCATE TABLE`, `DROP COLUMN`, `SQL001`), `ALTER TABLE ... ADD COLUMN ... NOT NULL` sin `DEFAULT` (`SQL002`), `CREATE [UNIQUE] INDEX` sin `CONCURRENTLY` configurable por motor (`postgres`/`mysql`/`sqlite`/`generico`, `SQL003`), cambios de tipo bloqueantes `ALTER COLUMN ... TYPE` / `MODIFY COLUMN` (`SQL004`), `UPDATE`/`DELETE FROM` sin `WHERE` de nivel superior (`SQL005`), múltiples sentencias DDL/DML fuera de `BEGIN`/`COMMIT`, ausencia de rollback (`requerirRollback`) y verificación secuencial de versiones en directorio (`verificarSecuencia`, `SQL006`), y credenciales en texto plano en DDL/DCL con redacción automática (`SQL007`), además de supresiones en línea (`-- qa-sql-ignore: SQL003`), puntaje `puntajeSql` (0–100), compuerta CI y reporte Markdown.
+19. **Auditor de Migraciones SQL/JS (`MIG001`–`MIG006`):** Auditoría de migraciones SQL y JavaScript (`exports.up` / `exports.down`) cubriendo DDL/DML destructivo irreversible (`MIG001`), bloqueos largos sin `CONCURRENTLY` o `NOT VALID` (`MIG002`), ausencia de sección rollback `-- down` / `down()` (`MIG003`), estrechamiento de tipos en `ALTER COLUMN` (`MIG004`), idempotencia y uso inválido de `CONCURRENTLY` en transacciones (`MIG005`), y colisiones de prefijos de versión / privilegios excesivos / credenciales embebidas (`MIG006`), con compuerta CI y reporte Markdown.
+20. **Orquestador Integral Multi-Pilar y Exportador SARIF 2.1.0 (`auditar-integral`):** Ejecuta en una sola pasada los pilares estáticos aplicables de un proyecto (`calidad-tests`, `privacidad`, `resiliencia-red`, `dependencias`, `migraciones`, `sql-migraciones`) más reportes externos opcionales (`graphql`, `openapi`, `i18n`, `trazas-http`), calcula un `puntajeGlobal` ponderado, evalúa una compuerta CI unificada (`evaluarCompuertaIntegral`) y exporta hallazgos normalizados con huellas deterministas SHA-256 al estándar **SARIF 2.1.0** (`application/sarif+json` compatible con GitHub Code Scanning).
 
 ---
 
@@ -50,7 +52,9 @@ flowchart TB
     Barrel --> Net["auditor-resiliencia-red.js<br/>Timeouts, Backoff Jitter & CB<br/>Idempotencia POST & Simulador"]
     Barrel --> Dep["auditor-dependencias.js<br/>Supply Chain DEP001-DEP006<br/>Lockfile, Licencias & Levenshtein"]
     Barrel --> Gql["auditor-graphql.js<br/>Parser SDL + Reglas GQL-001..007<br/>Breaking Changes, Depth & Gate CI"]
+    Barrel --> Mig["auditor-migraciones.js<br/>Migraciones SQL/JS MIG001-MIG006<br/>Rollback, Locks & Gate CI"]
     Barrel --> Sql["auditor-sql-migraciones.js<br/>Lexer SQL + Reglas SQL001-SQL007<br/>DDL Locks, Rollback & Gate CI"]
+    Barrel --> Int["auditor-integral.js<br/>Orquestador Multi-Pilar + SARIF 2.1.0<br/>Puntaje Ponderado & Gate CI"]
 ```
 
 > 📖 **Justificación arquitectónica:** Consulta [`docs/arquitectura/adr-001-contratos-y-datos-deterministas.md`](../docs/arquitectura/adr-001-contratos-y-datos-deterministas.md).
@@ -140,6 +144,9 @@ node src/cli.js auditar-graphql --esquema ./schema.graphql --esquema-base ./sche
 
 # 21. Auditar migraciones SQL y seguridad DDL (SQL001-SQL007) en archivo o directorio con compuerta CI
 node src/cli.js auditar-sql --ruta ./migrations --motor postgres --requerir-rollback --verificar-secuencia --puntaje-minimo 85 --formato markdown --compuerta
+
+# 22. Ejecutar auditoria integral multi-pilar con compuerta CI y exportar SARIF 2.1.0 para GitHub Code Scanning
+node src/cli.js auditar-integral --ruta . --compuerta --formato sarif --salida ./qa-results.sarif
 ```
 
 ---
@@ -198,6 +205,10 @@ import {
   auditarDirectorioSql,
   evaluarCompuertaSqlMigraciones,
   formatearReporteSqlMigracionesMarkdown,
+  auditarProyectoIntegral,
+  generarReporteSarif,
+  evaluarCompuertaIntegral,
+  formatearReporteIntegralMarkdown,
 } from './src/index.js';
 
 const rng = crearGeneradorDeterminista('semilla-reproducible-2026');
@@ -350,6 +361,12 @@ const compuertaSql = evaluarCompuertaSqlMigraciones(reporteSql, {
   maxHallazgosAltos: 0,
 });
 const reporteSqlMd = formatearReporteSqlMigracionesMarkdown(reporteSql, compuertaSql);
+
+// Orquestador integral multi-pilar y exportacion SARIF 2.1.0
+const reporteIntegral = auditarProyectoIntegral('./mi-proyecto');
+const compuertaIntegral = evaluarCompuertaIntegral(reporteIntegral, { minPuntajeGlobal: 85 });
+const reporteSarif = generarReporteSarif(compuertaIntegral);
+const reporteIntegralMd = formatearReporteIntegralMarkdown(compuertaIntegral);
 ```
 
 ---
@@ -375,5 +392,7 @@ const reporteSqlMd = formatearReporteSqlMigracionesMarkdown(reporteSql, compuert
 | `tests/auditor-resiliencia-red.test.js` | Análisis estático de clientes HTTP (`fetch`, `axios`, `axios.create`, `http.request`, `got`, `ky`) y políticas JSON/JS; reglas de timeouts/AbortController, reintentos infinitos o excesivos, backoff sin jitter, `POST`/`PATCH` sin `Idempotency-Key`, *circuit breaker* y *fallback*; supresiones `resiliencia-ignore`, escaneo de directorios, simulador determinista `simularBackoffJitters`, compuerta CI y reporte Markdown. |
 | `tests/auditor-dependencias.test.js` | Catálogo inmutable `DEP001`–`DEP006`, distancia exacta de Levenshtein, scripts de ciclo de vida riesgosos y `hasInstallScript`, rangos de versión inseguros y Git sin SHA, integridad/sincronización semver de `package-lock.json` (v1/v3), políticas de licencias SPDX, higiene del manifiesto, detección de *typosquatting*, escaneo de directorios, compuerta CI, reporte Markdown e integración CLI `auditar-dependencias`. |
 | `tests/auditor-graphql.test.js` | Catálogo inmutable `GQL-001`–`GQL-007`, parser SDL ligero (`type`/`input`/`enum`/`interface`/`union`/`scalar`/`extend`/directivas/descripciones), paginación en listas, autorización en mutaciones y campos sensibles, `@deprecated` sin `reason`, auditoría de consultas (profundidad máxima, *alias batching*, ciclos en fragmentos e introspección `__schema`/`__type`), detector determinista de *breaking changes*, compuerta CI, reporte Markdown e integración CLI `auditar-graphql` (códigos `0`/`1`/`2`). |
+| `tests/auditor-migraciones.test.js` | Catálogo `MIG001`–`MIG006`, detección de DDL destructivo, bloqueos sin `CONCURRENTLY`, ausencia de rollback `-- down`/`down()`, estrechamiento de tipos, colisiones de versión, compuerta CI y CLI `auditar-migraciones`. |
 | `tests/auditor-sql-migraciones.test.js` | Catálogo inmutable `SQL001`–`SQL007`, divisor léxico SQL consciente de comillas/comentarios/*dollar-quotes* y secciones `UP`/`DOWN`, operaciones destructivas, `ADD COLUMN NOT NULL` sin `DEFAULT`, `CREATE INDEX` sin `CONCURRENTLY` por motor, `ALTER/MODIFY COLUMN`, `UPDATE`/`DELETE` sin `WHERE`, transacciones/rollback, credenciales DDL redactadas, supresiones `qa-sql-ignore`, escaneo de directorio con secuencia de versiones, compuerta CI, reporte Markdown e integración CLI `auditar-sql`. |
-| `tests/cli.test.js` | Pruebas de integración en subproceso real (`execFileSync`) verificando salida JSON/CSV/Markdown y códigos de salida POSIX (`0` aprobado / `1` bloqueado) para todos los subcomandos, incluyendo `auditar-a11y`, `calcular-contraste`, `auditar-cobertura`, `matriz-pairwise`, `auditar-pares`, `evaluar-rendimiento`, `auditar-tests`, `auditar-har`, `auditar-openapi`, `auditar-i18n`, `auditar-privacidad`, `priorizar-regresion` y `auditar-resiliencia-red`. |
+| `tests/auditor-integral.test.js` | Catálogo `PILARES_AUDITORIA`, normalización heterogénea de hallazgos y rutas Windows/POSIX, mapeo de severidad y huellas SHA-256 SARIF 2.1.0, orquestación multi-pilar en proyectos mixtos, integración de reportes externos (GraphQL), compuerta integral (`minPuntajeGlobal`, `pilaresObligatorios`, `puntajeMinimoPorPilar`) y formato Markdown. |
+| `tests/cli.test.js` | Pruebas de integración en subproceso real (`execFileSync`) verificando salida JSON/CSV/Markdown/SARIF y códigos de salida POSIX (`0` aprobado / `1` bloqueado) para todos los subcomandos, incluyendo `auditar-a11y`, `calcular-contraste`, `auditar-cobertura`, `matriz-pairwise`, `auditar-pares`, `evaluar-rendimiento`, `auditar-tests`, `auditar-har`, `auditar-openapi`, `auditar-i18n`, `auditar-privacidad`, `priorizar-regresion`, `auditar-resiliencia-red`, `auditar-migraciones` y `auditar-integral`. |
