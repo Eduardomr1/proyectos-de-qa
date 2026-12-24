@@ -198,3 +198,12 @@ export {
   evaluarCompuertaIntegral,
   formatearReporteIntegralMarkdown,
 } from './auditor-integral.js';
+
+export {
+  REGLAS_CI_WORKFLOW,
+  parsearWorkflowYaml,
+  auditarWorkflowCi,
+  auditarDirectorioWorkflowsCi,
+  evaluarCompuertaWorkflowCi,
+  formatearReporteWorkflowCiMarkdown,
+} from './auditor-configuracion-ci.js';
