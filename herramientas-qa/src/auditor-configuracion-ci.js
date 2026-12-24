@@ -539,4 +539,108 @@ export function auditarDirectorioWorkflowsCi(rutaDir) {
   };
 }
 
+/**
+ * Evalúa la compuerta de seguridad CI para un workflow individual o directorio de workflows.
+ */
+export function evaluarCompuertaWorkflowCi(reporteOContenido, opciones = {}) {
+  const {
+    minPuntaje = 80,
+    maxCriticas = 0,
+    maxAltas = 0,
+    maxMedias = Infinity,
+    archivo = 'workflow.yml',
+  } = opciones;
+
+  const reporte =
+    typeof reporteOContenido === 'string'
+      ? auditarWorkflowCi(reporteOContenido, archivo)
+      : reporteOContenido;
+
+  if (!reporte || typeof reporte !== 'object' || !reporte.conteoPorSeveridad) {
+    throw new TypeError('Se requiere un reporte válido de auditarWorkflowCi/auditarDirectorioWorkflowsCi o YAML en string.');
+  }
+
+  const razonesRechazo = [];
+  if (reporte.puntajeSeguridadCi < minPuntaje) {
+    razonesRechazo.push(
+      `Puntaje de seguridad CI (${reporte.puntajeSeguridadCi}/100) inferior al mínimo (${minPuntaje}).`,
+    );
+  }
+  if (reporte.conteoPorSeveridad.critica > maxCriticas) {
+    razonesRechazo.push(
+      `Hallazgos críticos (${reporte.conteoPorSeveridad.critica}) superan el máximo (${maxCriticas}).`,
+    );
+  }
+  if (reporte.conteoPorSeveridad.alta > maxAltas) {
+    razonesRechazo.push(
+      `Hallazgos altos (${reporte.conteoPorSeveridad.alta}) superan el máximo (${maxAltas}).`,
+    );
+  }
+  if (reporte.conteoPorSeveridad.media > maxMedias) {
+    razonesRechazo.push(
+      `Hallazgos medios (${reporte.conteoPorSeveridad.media}) superan el máximo (${maxMedias}).`,
+    );
+  }
+
+  return {
+    aprobada: razonesRechazo.length === 0,
+    razonesRechazo,
+    umbrales: { minPuntaje, maxCriticas, maxAltas, maxMedias },
+    reporte,
+  };
+}
+
+/**
+ * Formatea la evaluación o reporte de auditoría de workflows CI en Markdown para PRs.
+ */
+export function formatearReporteWorkflowCiMarkdown(evaluacionOReporte) {
+  const esCompuerta = Boolean(evaluacionOReporte && typeof evaluacionOReporte === 'object' && evaluacionOReporte.reporte);
+  const reporte = esCompuerta ? evaluacionOReporte.reporte : evaluacionOReporte;
+  const estado = esCompuerta
+    ? evaluacionOReporte.aprobada
+      ? 'APROBADA'
+      : 'RECHAZADA'
+    : reporte.conteoPorSeveridad.critica === 0 && reporte.conteoPorSeveridad.alta === 0
+      ? 'SALUDABLE'
+      : 'CON RIESGOS';
+
+  const objetivo = reporte.directorio ?? reporte.archivo ?? 'workflow.yml';
+  const lineas = [
+    `## Auditoría de Seguridad CI/CD (${objetivo}) — ${estado}`,
+    '',
+    `- **Puntaje de seguridad CI:** **${reporte.puntajeSeguridadCi}/100**`,
+    `- **Hallazgos:** ${reporte.totalHallazgos} (Crítica: ${reporte.conteoPorSeveridad.critica} · Alta: ${reporte.conteoPorSeveridad.alta} · Media: ${reporte.conteoPorSeveridad.media} · Baja: ${reporte.conteoPorSeveridad.baja})`,
+  ];
+
+  if (reporte.totalWorkflows !== undefined) {
+    lineas.push(`- **Workflows auditados:** ${reporte.totalWorkflows}`);
+  } else if (reporte.totalJobs !== undefined) {
+    lineas.push(`- **Jobs analizados:** ${reporte.totalJobs}`);
+  }
+
+  if (esCompuerta && evaluacionOReporte.razonesRechazo.length > 0) {
+    lineas.push('', '### Razones de rechazo', '');
+    for (const razon of evaluacionOReporte.razonesRechazo) {
+      lineas.push(`- ${razon}`);
+    }
+  }
+
+  if (reporte.hallazgos.length > 0) {
+    lineas.push(
+      '',
+      '### Hallazgos detectados',
+      '',
+      '| Severidad | Regla | Línea | Detalle |',
+      '| :---: | :--- | :---: | :--- |',
+    );
+    for (const h of reporte.hallazgos) {
+      lineas.push(
+        `| **${h.severidad.toUpperCase()}** | \`${h.regla}\` (\`${h.codigo}\`) | ${h.linea} | ${h.detalle.replace(/\|/g, '\\|')} |`,
+      );
+    }
+  }
+
+  return lineas.join('\n');
+}
+
 export { CONTEXTOS_NO_CONFIABLES, REGEX_SHA_40, REGEX_EXPRESION_GHA };
