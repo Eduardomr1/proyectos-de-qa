@@ -563,13 +563,21 @@ export function auditarProyectoIntegral(rutaDirectorio, opciones = {}) {
           ...optsPilar,
         });
         break;
-      case 'migraciones':
-        reporte = auditarDirectorioMigraciones(rutaAbs, {
+      case 'migraciones': {
+        const {
+          directorio: dirMigracionesOpt,
+          extensionesIncluidas = ['.sql'],
+          ...restoMigracionesOpts
+        } = optsPilar;
+        const dirMigraciones = dirMigracionesOpt ? resolve(rutaAbs, dirMigracionesOpt) : rutaAbs;
+        reporte = auditarDirectorioMigraciones(dirMigraciones, {
           reglasDesactivadas,
           directoriosIgnorados,
-          ...optsPilar,
+          extensionesIncluidas,
+          ...restoMigracionesOpts,
         });
         break;
+      }
       case 'sql-migraciones':
         reporte = auditarDirectorioSql(rutaAbs, {
           reglasDesactivadas,
