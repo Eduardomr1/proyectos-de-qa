@@ -30,6 +30,10 @@ import { REGLAS_GRAPHQL } from './auditor-graphql.js';
 import { REGLAS_OPENAPI } from './auditor-openapi.js';
 import { REGLAS_I18N } from './auditor-i18n.js';
 import { REGLAS_TRAZAS_HTTP } from './auditor-trazas-http.js';
+import {
+  REGLAS_CI_WORKFLOW,
+  auditarDirectorioWorkflowsCi,
+} from './auditor-configuracion-ci.js';
 
 const SARIF_SCHEMA_URL = 'https://json.schemastore.org/sarif-2.1.0.json';
 const HERRAMIENTA_NOMBRE = '@eduardomr1/herramientas-qa';
@@ -120,6 +124,14 @@ export const PILARES_AUDITORIA = Object.freeze({
     pesoPorDefecto: 1.1,
     campoPuntaje: 'puntajeSql',
     reglas: REGLAS_SQL_MIGRACIONES,
+    soportaDirectorio: true,
+  }),
+  'configuracion-ci': Object.freeze({
+    id: 'configuracion-ci',
+    nombre: 'Workflows CI/CD GitHub Actions (CI001-CI006)',
+    pesoPorDefecto: 1.2,
+    campoPuntaje: 'puntajeSeguridadCi',
+    reglas: REGLAS_CI_WORKFLOW,
     soportaDirectorio: true,
   }),
   graphql: Object.freeze({
@@ -269,11 +281,15 @@ function detectarArchivosAuditados(reporte, pilarId) {
   if (!esObjetoPlano(reporte)) return null;
   if (typeof reporte.archivosAuditados === 'number') return reporte.archivosAuditados;
   if (typeof reporte.totalArchivos === 'number') return reporte.totalArchivos;
+  if (typeof reporte.totalWorkflows === 'number') return reporte.totalWorkflows;
   if (esObjetoPlano(reporte.metricas) && typeof reporte.metricas.archivosAuditados === 'number') {
     return reporte.metricas.archivosAuditados;
   }
   if (Array.isArray(reporte.archivos)) return reporte.archivos.length;
   if (pilarId === 'dependencias' && typeof reporte.puntajeDependencias === 'number') {
+    return 1;
+  }
+  if (pilarId === 'configuracion-ci' && typeof reporte.totalJobs === 'number') {
     return 1;
   }
   return null;
@@ -535,6 +551,23 @@ export function auditarProyectoIntegral(rutaDirectorio, opciones = {}) {
       continue;
     }
 
+    if (pilarId === 'configuracion-ci' && !optsPilar.directorio) {
+      const dirWorkflowsDefecto = join(rutaAbs, '.github', 'workflows');
+      if (!existsSync(dirWorkflowsDefecto) || !statSync(dirWorkflowsDefecto).isDirectory()) {
+        resultadosPorPilar[pilarId] = {
+          pilar: pilarId,
+          nombre: def.nombre,
+          estado: 'omitido',
+          motivoOmision: 'No se encontró el directorio .github/workflows en el proyecto.',
+          peso,
+          archivosAuditados: 0,
+          puntaje: null,
+          resumenHallazgos: { total: 0, criticas: 0, altas: 0, medias: 0, bajas: 0 },
+        };
+        continue;
+      }
+    }
+
     let reporte;
     switch (pilarId) {
       case 'calidad-tests':
@@ -585,6 +618,18 @@ export function auditarProyectoIntegral(rutaDirectorio, opciones = {}) {
           ...optsPilar,
         });
         break;
+      case 'configuracion-ci': {
+        const { directorio: dirCiOpt, ...restoCiOpts } = optsPilar;
+        const dirWorkflows = dirCiOpt
+          ? resolve(rutaAbs, dirCiOpt)
+          : join(rutaAbs, '.github', 'workflows');
+        reporte = auditarDirectorioWorkflowsCi(dirWorkflows, {
+          reglasDesactivadas,
+          baseDir: rutaAbs,
+          ...restoCiOpts,
+        });
+        break;
+      }
     }
 
     const archivosAuditados = detectarArchivosAuditados(reporte, pilarId) ?? 0;

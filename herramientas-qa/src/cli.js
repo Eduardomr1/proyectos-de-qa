@@ -174,9 +174,9 @@ Comandos disponibles:
       Audita migraciones SQL y seguridad DDL (SQL001-SQL007: operaciones destructivas, ADD COLUMN NOT NULL sin DEFAULT, CREATE INDEX sin CONCURRENTLY, ALTER/MODIFY COLUMN bloqueante, UPDATE/DELETE sin WHERE, transacciones/rollback y credenciales literales) con compuerta CI opcional.
 
   auditar-integral [--ruta <dir> | --dir <dir>] [--pilares p1,p2] [--ignorar-reglas r1,r2] [--ignorar-dirs d1,d2] [--pilares-obligatorios p1,p2] [--puntaje-minimo N] [--max-criticos N] [--max-altos N] [--max-medios N] [--max-bajos N] [--max-total N] [--prefijar-regla] [--formato json|markdown|sarif] [--markdown] [--sarif] [--compuerta] [--salida <archivo>]
-      Ejecuta auditoria multi-pilar unificada (tests, privacidad, resiliencia-red, dependencias, migraciones, sql-migraciones) con puntaje global ponderado, compuerta CI opcional y exportacion a SARIF 2.1.0.
+      Ejecuta auditoria multi-pilar unificada (tests, privacidad, resiliencia-red, dependencias, migraciones, sql-migraciones, configuracion-ci) con puntaje global ponderado, compuerta CI opcional y exportacion a SARIF 2.1.0.
 
-  auditar-ci (--archivo <workflow.yml> | --dir <directorio>) [--min-puntaje N] [--max-criticas N] [--max-altas N] [--max-medias N] [--markdown]
+  auditar-ci (--archivo <workflow.yml> | --dir <directorio>) [--min-puntaje N] [--max-criticas N] [--max-altas N] [--max-medias N] [--ignorar-reglas r1,r2] [--markdown]
       Audita workflows YAML de GitHub Actions (CI001-CI006: inyeccion en run:, actions sin SHA-1, pull_request_target, permissions, timeout-minutes y secretos) con compuerta CI.
 `;
   process.stdout.write(texto);
@@ -1532,10 +1532,20 @@ export function ejecutarCli(argv = process.argv.slice(2)) {
         return 1;
       }
 
+      const ignorarReglasRaw = leerOpcion(argv, '--ignorar-reglas');
+      const reglasDesactivadas = ignorarReglasRaw
+        ? ignorarReglasRaw
+            .split(',')
+            .map((s) => s.trim())
+            .filter(Boolean)
+        : [];
+
       const formatoMarkdown = argv.includes('--markdown');
       const reporte = rutaArchivo
-        ? auditarWorkflowCi(readFileSync(resolve(rutaArchivo), 'utf8'), rutaArchivo)
-        : auditarDirectorioWorkflowsCi(rutaDir);
+        ? auditarWorkflowCi(readFileSync(resolve(rutaArchivo), 'utf8'), rutaArchivo, {
+            reglasDesactivadas,
+          })
+        : auditarDirectorioWorkflowsCi(rutaDir, { reglasDesactivadas });
       const evaluacion = evaluarCompuertaWorkflowCi(reporte, opciones);
 
       if (formatoMarkdown) {
