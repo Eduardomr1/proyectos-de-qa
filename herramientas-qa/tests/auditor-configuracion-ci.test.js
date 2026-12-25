@@ -1,6 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 
@@ -122,6 +122,46 @@ describe('auditor-configuracion-ci · Escaneo de directorio, compuerta CI y Mark
       const mdOk = formatearReporteWorkflowCiMarkdown(okGate);
       assert.match(mdOk, /APROBADA/);
       assert.match(mdOk, /\*\*100\/100\*\*/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('soporta reglasDesactivadas por ID/código, baseDir relativo y expone metadatos nombre/categoria', () => {
+    for (const regla of Object.values(REGLAS_CI_WORKFLOW)) {
+      assert.equal(typeof regla.nombre, 'string');
+      assert.equal(typeof regla.categoria, 'string');
+      assert.ok(regla.nombre.length > 0);
+      assert.ok(regla.categoria.length > 0);
+    }
+
+    const dir = mkdtempSync(join(tmpdir(), 'herramientas-qa-ci-opts-'));
+    try {
+      const wfDir = join(dir, '.github', 'workflows');
+      mkdirSync(wfDir, { recursive: true });
+      writeFileSync(
+        join(wfDir, 'build.yml'),
+        `on: push\njobs:\n  build:\n    runs-on: ubuntu-latest\n    steps:\n      - uses: actions/checkout@v4\n`,
+        'utf8',
+      );
+
+      const filtrado = auditarDirectorioWorkflowsCi(wfDir, {
+        baseDir: dir,
+        reglasDesactivadas: ['CI004', 'job-sin-timeout'],
+      });
+      assert.equal(filtrado.totalWorkflows, 1);
+      assert.equal(filtrado.workflows[0].archivo, '.github/workflows/build.yml');
+      assert.deepEqual(
+        filtrado.hallazgos.map((h) => h.regla),
+        ['CI002'],
+      );
+      assert.equal(filtrado.puntajeSeguridadCi, 82);
+
+      assert.throws(() => auditarWorkflowCi(WORKFLOW_ENDURECIDO, 'ci.yml', 'invalido'), TypeError);
+      assert.throws(
+        () => auditarWorkflowCi(WORKFLOW_ENDURECIDO, 'ci.yml', { reglasDesactivadas: 'CI001' }),
+        TypeError,
+      );
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

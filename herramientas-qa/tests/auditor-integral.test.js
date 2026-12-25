@@ -21,6 +21,7 @@ describe('auditor-integral · Catálogo de Pilares y Normalización SARIF 2.1.0'
     assert.ok(PILARES_DIRECTORIO_DEFECTO.includes('privacidad'));
     assert.ok(PILARES_DIRECTORIO_DEFECTO.includes('dependencias'));
     assert.ok(PILARES_DIRECTORIO_DEFECTO.includes('sql-migraciones'));
+    assert.ok(PILARES_DIRECTORIO_DEFECTO.includes('configuracion-ci'));
     assert.ok(Object.hasOwn(PILARES_AUDITORIA, 'graphql'));
     assert.equal(PILARES_AUDITORIA.graphql.soportaDirectorio, false);
   });
@@ -297,6 +298,61 @@ describe('auditor-integral · Orquestador Multi-Pilar y Compuerta CI', () => {
       const sarifDesdeArray = generarReporteSarif([{ pilar: 'graphql', reporte: repGql }]);
       assert.equal(sarifDesdeArray.version, '2.1.0');
       assert.ok(sarifDesdeArray.runs[0].results.some((r) => r.ruleId === 'GQL-001'));
+    } finally {
+      rmSync(dirTmp, { recursive: true, force: true });
+    }
+  });
+
+  it('audita configuracion-ci en .github/workflows con rutas relativas SARIF, reglasDesactivadas y omisión cuando no existe', () => {
+    const dirTmp = mkdtempSync(join(tmpdir(), 'qa-integral-ci-'));
+    try {
+      mkdirSync(join(dirTmp, '.github', 'workflows'), { recursive: true });
+      writeFileSync(
+        join(dirTmp, '.github', 'workflows', 'ci.yml'),
+        [
+          'on: pull_request_target',
+          'permissions: write-all',
+          'jobs:',
+          '  deploy:',
+          '    runs-on: ubuntu-latest',
+          '    steps:',
+          '      - uses: actions/checkout@v4',
+          '      - run: echo "${{ github.event.pull_request.title }}"',
+        ].join('\n'),
+        'utf8'
+      );
+
+      const reporte = auditarProyectoIntegral(dirTmp, {
+        pilares: ['configuracion-ci'],
+        reglasDesactivadas: ['CI005'],
+      });
+      assert.equal(reporte.totalPilaresEvaluados, 1);
+      assert.equal(reporte.resultadosPorPilar['configuracion-ci'].estado, 'evaluado');
+      assert.equal(reporte.resultadosPorPilar['configuracion-ci'].archivosAuditados, 1);
+      assert.ok(reporte.hallazgos.some((h) => h.regla === 'CI001'));
+      assert.ok(!reporte.hallazgos.some((h) => h.regla === 'CI005'));
+      assert.equal(reporte.hallazgos[0].archivo, '.github/workflows/ci.yml');
+
+      const sarif = generarReporteSarif(reporte, { prefijarRegla: true });
+      assert.ok(sarif.runs[0].results.some((r) => r.ruleId === 'configuracion-ci/CI001'));
+      assert.equal(
+        sarif.runs[0].results[0].locations[0].physicalLocation.artifactLocation.uri,
+        '.github/workflows/ci.yml'
+      );
+      const reglaSarif = sarif.runs[0].tool.driver.rules.find(
+        (r) => r.id === 'configuracion-ci/CI001'
+      );
+      assert.equal(reglaSarif.properties.categoria, 'inyeccion-ci');
+
+      const dirSinCi = mkdtempSync(join(tmpdir(), 'qa-integral-sin-ci-'));
+      try {
+        mkdirSync(join(dirSinCi, 'src'), { recursive: true });
+        writeFileSync(join(dirSinCi, 'src', 'app.js'), 'export const x = 1;\n', 'utf8');
+        const repSinCi = auditarProyectoIntegral(dirSinCi);
+        assert.equal(repSinCi.resultadosPorPilar['configuracion-ci'].estado, 'omitido');
+      } finally {
+        rmSync(dirSinCi, { recursive: true, force: true });
+      }
     } finally {
       rmSync(dirTmp, { recursive: true, force: true });
     }

@@ -1542,6 +1542,37 @@ describe('cli · Integracion de linea de comandos herramientas-qa', () => {
       assert.match(failRes.stdout, /Auditoría de Seguridad CI\/CD .* — RECHAZADA/);
       assert.match(failRes.stdout, /CI001/);
 
+      const filtradoRes = correrCli([
+        'auditar-ci',
+        '--archivo',
+        wfInseguro,
+        '--ignorar-reglas',
+        'CI001,CI002,CI004,CI005,CI006',
+      ]);
+      assert.equal(filtradoRes.status, 0);
+      const parsedFiltrado = JSON.parse(filtradoRes.stdout);
+      assert.equal(parsedFiltrado.aprobada, true);
+      assert.equal(parsedFiltrado.reporte.totalHallazgos, 0);
+
+      mkdirSync(join(dirTemporal, '.github', 'workflows'), { recursive: true });
+      writeFileSync(
+        join(dirTemporal, '.github', 'workflows', 'ci.yml'),
+        readFileSync(wfInseguro, 'utf8'),
+        'utf8'
+      );
+      const integralCiSarif = correrCli([
+        'auditar-integral',
+        '--ruta',
+        dirTemporal,
+        '--pilares',
+        'configuracion-ci',
+        '--prefijar-regla',
+        '--sarif',
+      ]);
+      assert.equal(integralCiSarif.status, 0);
+      const sarifCi = JSON.parse(integralCiSarif.stdout);
+      assert.ok(sarifCi.runs[0].results.some((r) => r.ruleId === 'configuracion-ci/CI001'));
+
       const sinArgs = correrCli(['auditar-ci']);
       assert.equal(sinArgs.status, 1);
       assert.match(sinArgs.stderr, /--archivo/);
