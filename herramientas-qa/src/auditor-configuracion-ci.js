@@ -9,12 +9,14 @@
  */
 
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { join, relative, resolve } from 'node:path';
 
 export const REGLAS_CI_WORKFLOW = Object.freeze({
   CI001: Object.freeze({
     id: 'CI001',
     codigo: 'inyeccion-expresion-run',
+    nombre: 'inyeccion-expresion-run',
+    categoria: 'inyeccion-ci',
     severidad: 'critica',
     penalizacion: 25,
     descripcion: 'Expresión de contexto controlable por atacante (${{ github.event.* / github.head_ref }}) interpolada directamente en `run:`.',
@@ -23,6 +25,8 @@ export const REGLAS_CI_WORKFLOW = Object.freeze({
   CI002: Object.freeze({
     id: 'CI002',
     codigo: 'action-sin-sha-pinning',
+    nombre: 'action-sin-sha-pinning',
+    categoria: 'supply-chain-ci',
     severidad: 'alta',
     penalizacion: 18,
     descripcion: 'Step `uses:` apunta a una etiqueta mutable (`@v4`, `@main`) en lugar de un commit SHA completo de 40 caracteres hexadecimales.',
@@ -31,6 +35,8 @@ export const REGLAS_CI_WORKFLOW = Object.freeze({
   CI003: Object.freeze({
     id: 'CI003',
     codigo: 'pull-request-target-riesgoso',
+    nombre: 'pull-request-target-riesgoso',
+    categoria: 'privilegios-ci',
     severidad: 'alta',
     penalizacion: 20,
     descripcion: 'Workflow activado por `pull_request_target` que hace checkout explícito de la rama o SHA del PR (`head.ref` / `head.sha`).',
@@ -39,6 +45,8 @@ export const REGLAS_CI_WORKFLOW = Object.freeze({
   CI004: Object.freeze({
     id: 'CI004',
     codigo: 'permisos-excesivos-o-ausentes',
+    nombre: 'permisos-excesivos-o-ausentes',
+    categoria: 'privilegios-ci',
     severidad: 'media',
     penalizacion: 12,
     descripcion: 'Workflow con `permissions: write-all` o sin bloque explícito de mínimo privilegio `permissions:`.',
@@ -47,6 +55,8 @@ export const REGLAS_CI_WORKFLOW = Object.freeze({
   CI005: Object.freeze({
     id: 'CI005',
     codigo: 'job-sin-timeout',
+    nombre: 'job-sin-timeout',
+    categoria: 'resiliencia-ci',
     severidad: 'media',
     penalizacion: 10,
     descripcion: 'Job sin `timeout-minutes` explícito (el valor por defecto de 360 minutos oculta cuelgues y consume cuota).',
@@ -55,6 +65,8 @@ export const REGLAS_CI_WORKFLOW = Object.freeze({
   CI006: Object.freeze({
     id: 'CI006',
     codigo: 'secreto-expuesto-o-sin-concurrency',
+    nombre: 'secreto-expuesto-o-sin-concurrency',
+    categoria: 'secretos-ci',
     severidad: 'baja',
     penalizacion: 5,
     descripcion: 'Impresión/interpolación directa de `${{ secrets.* }}` en `echo`/`curl` o ausencia de `concurrency` en workflows de `pull_request`.',
@@ -316,11 +328,35 @@ export function parsearWorkflowYaml(contenido) {
 
 const ORDEN_SEVERIDAD = Object.freeze({ critica: 0, alta: 1, media: 2, baja: 3 });
 
+function esObjetoPlano(valor) {
+  return valor !== null && typeof valor === 'object' && !Array.isArray(valor);
+}
+
+function normalizarReglasDesactivadas(lista) {
+  if (lista === undefined || lista === null) return new Set();
+  if (!Array.isArray(lista)) {
+    throw new TypeError('opciones.reglasDesactivadas debe ser un arreglo de IDs o códigos de regla.');
+  }
+  const resultado = new Set();
+  for (const item of lista) {
+    if (typeof item !== 'string') {
+      throw new TypeError('Cada elemento de opciones.reglasDesactivadas debe ser una cadena.');
+    }
+    const limpio = item.trim();
+    if (!limpio) continue;
+    resultado.add(limpio.toUpperCase());
+    resultado.add(limpio.toLowerCase());
+  }
+  return resultado;
+}
+
 function crearHallazgoCi(reglaId, archivo, linea, detalle, extra = {}) {
   const regla = REGLAS_CI_WORKFLOW[reglaId];
   return {
     regla: regla.id,
     codigo: regla.codigo,
+    nombre: regla.nombre,
+    categoria: regla.categoria,
     severidad: regla.severidad,
     penalizacion: regla.penalizacion,
     archivo,
@@ -345,8 +381,20 @@ function esActionTercerosSinSha(uses) {
 
 /**
  * Audita un archivo YAML de GitHub Actions contra las reglas CI001–CI006.
+ *
+ * @param {string} contenido
+ * @param {string} [archivo='workflow.yml']
+ * @param {object} [opciones]
+ * @param {string[]} [opciones.reglasDesactivadas]
+ * @param {string[]} [opciones.ignorarReglas]
  */
-export function auditarWorkflowCi(contenido, archivo = 'workflow.yml') {
+export function auditarWorkflowCi(contenido, archivo = 'workflow.yml', opciones = {}) {
+  if (!esObjetoPlano(opciones)) {
+    throw new TypeError('opciones debe ser un objeto plano.');
+  }
+  const reglasDesactivadas = normalizarReglasDesactivadas(
+    opciones.reglasDesactivadas ?? opciones.ignorarReglas,
+  );
   const parsed = parsearWorkflowYaml(contenido);
   const hallazgos = [];
   const esPullRequestTarget = parsed.triggers.includes('pull_request_target');
@@ -475,7 +523,16 @@ export function auditarWorkflowCi(contenido, archivo = 'workflow.yml') {
     }
   }
 
-  hallazgos.sort(
+  const hallazgosFiltrados =
+    reglasDesactivadas.size === 0
+      ? hallazgos
+      : hallazgos.filter(
+          (h) =>
+            !reglasDesactivadas.has(h.regla.toUpperCase()) &&
+            !reglasDesactivadas.has(h.codigo.toLowerCase()),
+        );
+
+  hallazgosFiltrados.sort(
     (a, b) =>
       ORDEN_SEVERIDAD[a.severidad] - ORDEN_SEVERIDAD[b.severidad] ||
       a.linea - b.linea ||
@@ -484,7 +541,7 @@ export function auditarWorkflowCi(contenido, archivo = 'workflow.yml') {
 
   const conteoPorSeveridad = { critica: 0, alta: 0, media: 0, baja: 0 };
   let penalizacion = 0;
-  for (const h of hallazgos) {
+  for (const h of hallazgosFiltrados) {
     conteoPorSeveridad[h.severidad] += 1;
     penalizacion += h.penalizacion;
   }
@@ -493,17 +550,34 @@ export function auditarWorkflowCi(contenido, archivo = 'workflow.yml') {
     archivo,
     triggers: parsed.triggers,
     totalJobs: parsed.jobs.length,
-    totalHallazgos: hallazgos.length,
+    totalHallazgos: hallazgosFiltrados.length,
     conteoPorSeveridad,
     puntajeSeguridadCi: Math.max(0, 100 - penalizacion),
-    hallazgos,
+    hallazgos: hallazgosFiltrados,
   };
 }
 
 /**
  * Audita todos los archivos `.yml` / `.yaml` dentro de un directorio de workflows.
+ *
+ * @param {string} rutaDir
+ * @param {object} [opciones]
+ * @param {string[]} [opciones.reglasDesactivadas]
+ * @param {string[]} [opciones.ignorarReglas]
+ * @param {string} [opciones.baseDir]
  */
-export function auditarDirectorioWorkflowsCi(rutaDir) {
+export function auditarDirectorioWorkflowsCi(rutaDir, opciones = {}) {
+  if (!esObjetoPlano(opciones)) {
+    throw new TypeError('opciones debe ser un objeto plano.');
+  }
+  const reglasDesactivadas = normalizarReglasDesactivadas(
+    opciones.reglasDesactivadas ?? opciones.ignorarReglas,
+  );
+  const baseDir =
+    typeof opciones.baseDir === 'string' && opciones.baseDir.trim() !== ''
+      ? resolve(opciones.baseDir)
+      : null;
+
   const dirAbs = resolve(rutaDir);
   if (!existsSync(dirAbs) || !statSync(dirAbs).isDirectory()) {
     throw new TypeError(`La ruta "${rutaDir}" no es un directorio válido.`);
@@ -514,7 +588,12 @@ export function auditarDirectorioWorkflowsCi(rutaDir) {
     .sort()
     .map((nombre) => join(dirAbs, nombre));
 
-  const reportes = archivos.map((ruta) => auditarWorkflowCi(readFileSync(ruta, 'utf8'), ruta));
+  const reportes = archivos.map((ruta) => {
+    const rutaEtiqueta = baseDir ? relative(baseDir, ruta).replace(/\\/g, '/') : ruta;
+    return auditarWorkflowCi(readFileSync(ruta, 'utf8'), rutaEtiqueta, {
+      reglasDesactivadas: [...reglasDesactivadas],
+    });
+  });
   const hallazgos = reportes.flatMap((r) => r.hallazgos);
   const conteoPorSeveridad = { critica: 0, alta: 0, media: 0, baja: 0 };
   for (const h of hallazgos) {
