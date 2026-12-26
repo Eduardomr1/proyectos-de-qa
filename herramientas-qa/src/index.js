@@ -190,11 +190,25 @@ export {
 } from './auditor-sql-migraciones.js';
 
 export {
+  REGISTRO_PILARES,
   PILARES_AUDITORIA,
   PILARES_DIRECTORIO_DEFECTO,
+  obtenerPilar,
+  listarPilares,
+  buscarMetaRegla,
+  ejecutarPilarDirectorio,
+  listarComandosCli,
+  generarTextoAyudaCli,
+} from './registro-pilares.js';
+
+export {
+  normalizarSeveridad,
   normalizarHallazgoSarif,
-  auditarProyectoIntegral,
   generarReporteSarif,
+} from './sarif.js';
+
+export {
+  auditarProyectoIntegral,
   evaluarCompuertaIntegral,
   formatearReporteIntegralMarkdown,
 } from './auditor-integral.js';
